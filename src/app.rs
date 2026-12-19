@@ -1,0 +1,1053 @@
+//! Application state and key handling.
+
+use crate::actions::{self, BoxSpec, ExportSpec};
+use crate::api::{BoxSummary, Client, Provider, SearchParams, ServerSort, Version};
+use crate::jobs::{self, Msg};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::{ListState, TableState};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+
+pub const PROVIDERS: &[&str] = &[
+    "virtualbox",
+    "libvirt",
+    "vmware_desktop",
+    "hyperv",
+    "parallels",
+    "qemu",
+    "utm",
+    "docker",
+];
+pub const ARCHS: &[&str] = &["amd64", "arm64", "i386"];
+const PAGE_SIZE: u32 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortCol {
+    Downloads,
+    Updated,
+    Created,
+    Name,
+    Version,
+}
+
+impl SortCol {
+    pub const ALL: [SortCol; 5] = [SortCol::Downloads, SortCol::Updated, SortCol::Created, SortCol::Name, SortCol::Version];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortCol::Downloads => "downloads",
+            SortCol::Updated => "updated",
+            SortCol::Created => "created",
+            SortCol::Name => "name",
+            SortCol::Version => "version",
+        }
+    }
+
+    fn server(self) -> Option<ServerSort> {
+        match self {
+            SortCol::Downloads => Some(ServerSort::Downloads),
+            SortCol::Updated => Some(ServerSort::Updated),
+            SortCol::Created => Some(ServerSort::Created),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Search,
+    User(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    List,
+    Detail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Versions,
+    Providers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    Search,
+    Filter,
+    User,
+    InitDir,
+    DownloadPath,
+    ExportDir,
+}
+
+impl PromptKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            PromptKind::Search => "Search registry (Enter to run)",
+            PromptKind::Filter => "Filter loaded rows",
+            PromptKind::User => "Browse all boxes of user / org",
+            PromptKind::InitDir => "Directory for the Vagrantfile",
+            PromptKind::DownloadPath => "Save box file to",
+            PromptKind::ExportDir => "Export destination directory",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub input: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pending {
+    WriteVagrantfile { path: PathBuf, content: String },
+    RunExports { program: PathBuf, runs: Vec<Vec<String>> },
+    BoxAdd { args: Vec<String>, label: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum Modal {
+    Help,
+    Log,
+    Message { title: String, lines: Vec<String> },
+    Confirm { title: String, lines: Vec<String>, action: Pending },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobState {
+    Running,
+    Done(String),
+    Failed(String),
+}
+
+pub struct Job {
+    pub label: String,
+    pub done: u64,
+    pub total: Option<u64>,
+    pub state: JobState,
+    pub last_line: Option<String>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+pub struct Detail {
+    pub tag: String,
+    pub data: Option<BoxSummary>,
+    pub error: Option<String>,
+    pub versions: ListState,
+    pub providers: TableState,
+    pub focus: Focus,
+    pub desc_scroll: u16,
+}
+
+impl Detail {
+    pub fn version(&self) -> Option<&Version> {
+        let d = self.data.as_ref()?;
+        let list = self.version_list(d);
+        list.get(self.versions.selected().unwrap_or(0)).copied()
+    }
+
+    /// Versions as shown: the detail's list, or just the current version as a fallback.
+    pub fn version_list<'a>(&self, d: &'a BoxSummary) -> Vec<&'a Version> {
+        if d.versions.is_empty() {
+            d.current_version.iter().collect()
+        } else {
+            d.versions.iter().collect()
+        }
+    }
+
+    pub fn provider(&self) -> Option<&Provider> {
+        self.version()?.providers.get(self.providers.selected().unwrap_or(0))
+    }
+}
+
+pub struct App {
+    pub client: Client,
+    pub tx: Sender<Msg>,
+    pub quit: bool,
+    pub screen: Screen,
+
+    pub source: Source,
+    pub query: String,
+    pub provider: Option<&'static str>,
+    pub arch: Option<&'static str>,
+    pub sort: SortCol,
+    pub descending: bool,
+    pub filter: String,
+    pub rows: Vec<BoxSummary>,
+    pub view: Vec<usize>,
+    pub table: TableState,
+    pub selected: BTreeSet<String>,
+    pub page: u32,
+    pub has_more: bool,
+    pub loading: bool,
+    generation: u64,
+
+    pub detail: Option<Detail>,
+    pub prompt: Option<Prompt>,
+    pub modal: Option<Modal>,
+    pub status: String,
+    pub jobs: Vec<Job>,
+    pub log: Vec<String>,
+    pub download_root: PathBuf,
+    pub export_bin: Option<PathBuf>,
+    pub vagrant_bin: Option<PathBuf>,
+}
+
+impl App {
+    pub fn new(client: Client, tx: Sender<Msg>, query: String, download_root: PathBuf) -> Self {
+        App {
+            client,
+            tx,
+            quit: false,
+            screen: Screen::List,
+            source: Source::Search,
+            query,
+            provider: None,
+            arch: None,
+            sort: SortCol::Downloads,
+            descending: true,
+            filter: String::new(),
+            rows: Vec::new(),
+            view: Vec::new(),
+            table: TableState::default(),
+            selected: BTreeSet::new(),
+            page: 1,
+            has_more: false,
+            loading: false,
+            generation: 0,
+            detail: None,
+            prompt: None,
+            modal: None,
+            status: String::new(),
+            jobs: Vec::new(),
+            log: Vec::new(),
+            download_root,
+            export_bin: actions::find_on_path("vagrant-registry-export"),
+            vagrant_bin: actions::find_on_path("vagrant"),
+        }
+    }
+
+    /// Kicks off the first fetch.
+    pub fn start(&mut self, user: Option<String>) {
+        match user {
+            Some(u) => self.load_user(u),
+            None => self.run_search(),
+        }
+    }
+
+    // ---------------------------------------------------------------- loading
+
+    fn search_params(&self) -> SearchParams {
+        SearchParams {
+            query: self.query.clone(),
+            provider: self.provider.map(str::to_string),
+            sort: self.sort.server().unwrap_or(ServerSort::Downloads),
+            descending: self.descending,
+            page: self.page,
+            limit: PAGE_SIZE,
+        }
+    }
+
+    pub fn run_search(&mut self) {
+        self.source = Source::Search;
+        self.page = 1;
+        self.generation += 1;
+        self.loading = true;
+        self.status = format!("searching \"{}\"…", self.query);
+        jobs::spawn_search(self.client.clone(), self.tx.clone(), self.search_params(), self.generation, false);
+    }
+
+    fn load_more(&mut self) {
+        if self.loading || !self.has_more || self.source != Source::Search {
+            return;
+        }
+        self.page += 1;
+        self.loading = true;
+        self.status = format!("loading page {}…", self.page);
+        jobs::spawn_search(self.client.clone(), self.tx.clone(), self.search_params(), self.generation, true);
+    }
+
+    pub fn load_user(&mut self, user: String) {
+        self.generation += 1;
+        self.loading = true;
+        self.status = format!("loading boxes of {user}…");
+        self.source = Source::User(user.clone());
+        jobs::spawn_user(self.client.clone(), self.tx.clone(), user, self.generation);
+    }
+
+    fn open_detail(&mut self, tag: String) {
+        self.detail = Some(Detail {
+            tag: tag.clone(),
+            data: None,
+            error: None,
+            versions: ListState::default().with_selected(Some(0)),
+            providers: TableState::default().with_selected(Some(0)),
+            focus: Focus::Versions,
+            desc_scroll: 0,
+        });
+        self.screen = Screen::Detail;
+        jobs::spawn_detail(self.client.clone(), self.tx.clone(), tag);
+    }
+
+    // ------------------------------------------------------------- messages
+
+    pub fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Boxes { generation, append, result } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.loading = false;
+                match result {
+                    Ok(boxes) => {
+                        let n = boxes.len();
+                        self.has_more = self.source == Source::Search && n as u32 >= PAGE_SIZE;
+                        if append {
+                            let known: BTreeSet<String> = self.rows.iter().map(|b| b.tag.clone()).collect();
+                            self.rows.extend(boxes.into_iter().filter(|b| !known.contains(&b.tag)));
+                        } else {
+                            self.rows = boxes;
+                            self.table.select(Some(0));
+                        }
+                        self.rebuild_view();
+                        self.status = format!("{} boxes loaded{}", self.rows.len(), if self.has_more { " (n: more)" } else { "" });
+                    }
+                    Err(e) => self.error(format!("{e:#}")),
+                }
+            }
+            Msg::Detail { tag, result } => {
+                if let Some(d) = self.detail.as_mut().filter(|d| d.tag == tag) {
+                    match result {
+                        Ok(b) => d.data = Some(b),
+                        Err(e) => d.error = Some(format!("{e:#}")),
+                    }
+                }
+            }
+            Msg::Progress { job, done, total } => {
+                if let Some(j) = self.jobs.get_mut(job) {
+                    j.done = done;
+                    j.total = total;
+                }
+            }
+            Msg::Line { job, line } => {
+                if let Some(j) = self.jobs.get_mut(job) {
+                    self.log.push(format!("[{}] {line}", j.label));
+                    j.last_line = Some(line);
+                }
+            }
+            Msg::Finished { job, result } => {
+                if let Some(j) = self.jobs.get_mut(job) {
+                    let (state, text) = match result {
+                        Ok(s) => (JobState::Done(s.clone()), format!("✔ {}: {s}", j.label)),
+                        Err(e) => (JobState::Failed(format!("{e:#}")), format!("✘ {}: {e:#}", j.label)),
+                    };
+                    j.state = state;
+                    j.cancel = None;
+                    self.log.push(text.clone());
+                    self.status = text;
+                }
+            }
+        }
+    }
+
+    fn error(&mut self, e: String) {
+        self.log.push(format!("error: {e}"));
+        self.status = format!("error: {e}");
+    }
+
+    // ---------------------------------------------------------- list model
+
+    /// Re-applies the local filter and sort, keeping the highlighted row if possible.
+    pub fn rebuild_view(&mut self) {
+        let keep = self.current_row().map(|b| b.tag.clone());
+        let f = self.filter.to_lowercase();
+        let mut v: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| {
+                let b = &self.rows[i];
+                let text_ok = f.is_empty()
+                    || b.tag.to_lowercase().contains(&f)
+                    || b.short_desc().to_lowercase().contains(&f);
+                let prov_ok = self.provider.is_none_or(|p| b.provider_names().iter().any(|n| n == p));
+                let arch_ok = self.arch.is_none_or(|a| b.arch_names().iter().any(|n| n == a));
+                text_ok && prov_ok && arch_ok
+            })
+            .collect();
+        let rows = &self.rows;
+        v.sort_by(|&a, &b| {
+            let (x, y) = (&rows[a], &rows[b]);
+            let o = match self.sort {
+                SortCol::Downloads => x.downloads.cmp(&y.downloads),
+                SortCol::Updated => x.updated_at.cmp(&y.updated_at),
+                SortCol::Created => x.created_at.cmp(&y.created_at),
+                SortCol::Name => x.tag.to_lowercase().cmp(&y.tag.to_lowercase()),
+                SortCol::Version => version_cmp(x.version_str(), y.version_str()),
+            };
+            if self.descending { o.reverse() } else { o }
+        });
+        self.view = v;
+        let idx = keep
+            .and_then(|t| self.view.iter().position(|&i| self.rows[i].tag == t))
+            .unwrap_or(0);
+        self.table.select(if self.view.is_empty() { None } else { Some(idx) });
+    }
+
+    pub fn current_row(&self) -> Option<&BoxSummary> {
+        let i = *self.view.get(self.table.selected()?)?;
+        self.rows.get(i)
+    }
+
+    fn move_list(&mut self, delta: i64) {
+        if self.view.is_empty() {
+            return;
+        }
+        let cur = self.table.selected().unwrap_or(0) as i64;
+        let max = self.view.len() as i64 - 1;
+        let next = (cur + delta).clamp(0, max);
+        self.table.select(Some(next as usize));
+        if next == max && delta > 0 {
+            self.load_more();
+        }
+    }
+
+    /// Tags of marked boxes, or the highlighted one when nothing is marked.
+    fn targets(&self) -> Vec<String> {
+        if self.selected.is_empty() {
+            self.current_row().map(|b| vec![b.tag.clone()]).unwrap_or_default()
+        } else {
+            self.selected.iter().cloned().collect()
+        }
+    }
+
+    fn row_by_tag(&self, tag: &str) -> Option<&BoxSummary> {
+        self.rows.iter().find(|b| b.tag == tag)
+    }
+
+    // -------------------------------------------------------------- keys
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.prompt.is_some() {
+            self.prompt_key(k);
+        } else if self.modal.is_some() {
+            self.modal_key(k);
+        } else {
+            match self.screen {
+                Screen::List => self.list_key(k),
+                Screen::Detail => self.detail_key(k),
+            }
+        }
+    }
+
+    fn open_prompt(&mut self, kind: PromptKind, input: String) {
+        self.prompt = Some(Prompt { kind, input });
+    }
+
+    fn prompt_key(&mut self, k: KeyEvent) {
+        let Some(p) = self.prompt.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => {
+                if p.kind == PromptKind::Filter {
+                    self.filter.clear();
+                    self.rebuild_view();
+                }
+                self.prompt = None;
+            }
+            KeyCode::Enter => {
+                let p = self.prompt.take().unwrap();
+                self.submit_prompt(p);
+            }
+            KeyCode::Backspace => {
+                p.input.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => p.input.clear(),
+            KeyCode::Char(c) => p.input.push(c),
+            _ => {}
+        }
+        if let Some(p) = &self.prompt {
+            if p.kind == PromptKind::Filter {
+                self.filter = p.input.clone();
+                self.rebuild_view();
+            }
+        }
+    }
+
+    fn submit_prompt(&mut self, p: Prompt) {
+        let input = p.input.trim().to_string();
+        match p.kind {
+            PromptKind::Search => {
+                // `user/name` jumps straight to a box page.
+                if let Some((u, n)) = crate::api::split_tag(&input).filter(|_| !input.contains(' ')) {
+                    let tag = format!("{u}/{n}");
+                    self.query = input;
+                    self.open_detail(tag);
+                } else {
+                    self.query = input;
+                    self.run_search();
+                }
+            }
+            PromptKind::Filter => {}
+            PromptKind::User => {
+                if !input.is_empty() {
+                    self.load_user(input);
+                }
+            }
+            PromptKind::InitDir => self.prepare_vagrantfile(PathBuf::from(input)),
+            PromptKind::DownloadPath => self.start_download(PathBuf::from(input)),
+            PromptKind::ExportDir => self.prepare_export(input),
+        }
+    }
+
+    fn modal_key(&mut self, k: KeyEvent) {
+        let Some(m) = self.modal.take() else { return };
+        match m {
+            Modal::Confirm { action, .. } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.run_pending(action),
+                _ => self.status = "cancelled".into(),
+            },
+            Modal::Log => match k.code {
+                KeyCode::Char('C') => {
+                    self.log.clear();
+                    self.modal = Some(Modal::Log);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn list_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc => {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.rebuild_view();
+                } else if !self.selected.is_empty() {
+                    self.selected.clear();
+                }
+            }
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('l') => self.modal = Some(Modal::Log),
+            KeyCode::Down | KeyCode::Char('j') => self.move_list(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_list(-1),
+            KeyCode::PageDown => self.move_list(15),
+            KeyCode::PageUp => self.move_list(-15),
+            KeyCode::Home | KeyCode::Char('g') => self.move_list(i64::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => self.move_list(i64::MAX / 2),
+            KeyCode::Char('/') => self.open_prompt(PromptKind::Search, self.query.clone()),
+            KeyCode::Char('f') => self.open_prompt(PromptKind::Filter, self.filter.clone()),
+            KeyCode::Char('u') => {
+                let seed = self.current_row().map(|b| b.username.clone()).unwrap_or_default();
+                self.open_prompt(PromptKind::User, seed)
+            }
+            KeyCode::Char('U') => {
+                if let Some(u) = self.current_row().map(|b| b.username.clone()) {
+                    self.load_user(u);
+                }
+            }
+            KeyCode::Char('n') => self.load_more(),
+            KeyCode::Char('R') => match self.source.clone() {
+                Source::Search => self.run_search(),
+                Source::User(u) => self.load_user(u),
+            },
+            KeyCode::Char('s') => {
+                let i = SortCol::ALL.iter().position(|c| *c == self.sort).unwrap_or(0);
+                self.sort = SortCol::ALL[(i + 1) % SortCol::ALL.len()];
+                self.descending = !matches!(self.sort, SortCol::Name);
+                self.resort();
+            }
+            KeyCode::Char('r') => {
+                self.descending = !self.descending;
+                self.resort();
+            }
+            KeyCode::Char('p') => {
+                self.provider = cycle(PROVIDERS, self.provider);
+                if self.source == Source::Search {
+                    self.run_search();
+                } else {
+                    self.rebuild_view();
+                }
+            }
+            KeyCode::Char('a') => {
+                self.arch = cycle(ARCHS, self.arch);
+                self.rebuild_view();
+            }
+            KeyCode::Char(' ') => {
+                if let Some(t) = self.current_row().map(|b| b.tag.clone()) {
+                    if !self.selected.remove(&t) {
+                        self.selected.insert(t);
+                    }
+                    self.move_list(1);
+                }
+            }
+            KeyCode::Char('v') => {
+                let all: Vec<String> = self.view.iter().map(|&i| self.rows[i].tag.clone()).collect();
+                if all.iter().all(|t| self.selected.contains(t)) {
+                    for t in &all {
+                        self.selected.remove(t);
+                    }
+                } else {
+                    self.selected.extend(all);
+                }
+            }
+            KeyCode::Char('c') => self.selected.clear(),
+            KeyCode::Enter | KeyCode::Right => {
+                if let Some(t) = self.current_row().map(|b| b.tag.clone()) {
+                    self.open_detail(t);
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(url) = self.current_row().map(|b| b.portal_url()) {
+                    self.open_url(&url);
+                }
+            }
+            KeyCode::Char('i') => self.ask_vagrantfile(),
+            KeyCode::Char('x') => self.ask_export(),
+            _ => {}
+        }
+    }
+
+    /// Changing to a server-side sort re-queries so the order covers the whole registry.
+    fn resort(&mut self) {
+        if self.source == Source::Search && self.sort.server().is_some() {
+            self.run_search();
+        } else {
+            self.rebuild_view();
+        }
+    }
+
+    fn detail_key(&mut self, k: KeyEvent) {
+        let Some(d) = self.detail.as_mut() else {
+            self.screen = Screen::List;
+            return;
+        };
+        let nver = d.data.as_ref().map(|b| d.version_list(b).len()).unwrap_or(0);
+        let nprov = d.version().map(|v| v.providers.len()).unwrap_or(0);
+        let step = |st: Option<usize>, n: usize, delta: i64| -> Option<usize> {
+            if n == 0 {
+                return None;
+            }
+            Some((st.unwrap_or(0) as i64 + delta).clamp(0, n as i64 - 1) as usize)
+        };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace | KeyCode::Left => {
+                self.screen = Screen::List;
+            }
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('l') => self.modal = Some(Modal::Log),
+            KeyCode::Tab | KeyCode::BackTab => {
+                d.focus = if d.focus == Focus::Versions { Focus::Providers } else { Focus::Versions };
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                let delta = if matches!(k.code, KeyCode::Down | KeyCode::Char('j')) { 1 } else { -1 };
+                match d.focus {
+                    Focus::Versions => {
+                        d.versions.select(step(d.versions.selected(), nver, delta));
+                        d.providers.select(Some(0));
+                    }
+                    Focus::Providers => d.providers.select(step(d.providers.selected(), nprov, delta)),
+                }
+            }
+            KeyCode::PageDown => d.desc_scroll = d.desc_scroll.saturating_add(5),
+            KeyCode::PageUp => d.desc_scroll = d.desc_scroll.saturating_sub(5),
+            KeyCode::Char('o') => {
+                if let Some(url) = d.data.as_ref().map(|b| b.portal_url()) {
+                    self.open_url(&url);
+                }
+            }
+            KeyCode::Char('R') => {
+                let t = d.tag.clone();
+                self.open_detail(t);
+            }
+            KeyCode::Char('d') => self.ask_download(),
+            KeyCode::Char('b') => self.ask_box_add(),
+            KeyCode::Char('i') => self.ask_vagrantfile(),
+            KeyCode::Char('x') => self.ask_export(),
+            KeyCode::Char('U') => {
+                if let Some(u) = d.tag.split('/').next().map(str::to_string) {
+                    self.screen = Screen::List;
+                    self.load_user(u);
+                }
+            }
+            KeyCode::Char('C') => self.cancel_jobs(),
+            _ => {}
+        }
+    }
+
+    fn open_url(&mut self, url: &str) {
+        match open::that_detached(url) {
+            Ok(()) => self.status = format!("opened {url}"),
+            Err(e) => self.error(format!("opening {url}: {e}")),
+        }
+    }
+
+    fn cancel_jobs(&mut self) {
+        let mut n = 0;
+        for j in &self.jobs {
+            if let Some(c) = &j.cancel {
+                c.store(true, Ordering::Relaxed);
+                n += 1;
+            }
+        }
+        self.status = format!("cancelling {n} download(s)");
+    }
+
+    // ------------------------------------------------------------ actions
+
+    /// What the Vagrantfile / export actions apply to: on the detail page the chosen
+    /// version and provider, on the list the marked (or highlighted) boxes.
+    fn specs(&self) -> Vec<BoxSpec> {
+        if self.screen == Screen::Detail {
+            if let Some(d) = &self.detail {
+                let v = d.version();
+                let p = d.provider();
+                return vec![BoxSpec {
+                    tag: d.tag.clone(),
+                    version: v.map(|v| v.version.clone()),
+                    provider: p.map(|p| p.name.clone()),
+                    arch: p.map(|p| p.arch().to_string()),
+                }];
+            }
+        }
+        self.targets()
+            .into_iter()
+            .map(|tag| {
+                let row = self.row_by_tag(&tag);
+                let prov = self
+                    .provider
+                    .map(str::to_string)
+                    .or_else(|| row.and_then(|r| r.provider_names().into_iter().next()));
+                BoxSpec {
+                    version: row.map(|r| r.version_str().to_string()).filter(|v| v != "-"),
+                    provider: prov,
+                    arch: self.arch.map(str::to_string),
+                    tag,
+                }
+            })
+            .collect()
+    }
+
+    fn ask_vagrantfile(&mut self) {
+        let specs = self.specs();
+        if specs.is_empty() {
+            self.status = "nothing selected".into();
+            return;
+        }
+        let dir = if specs.len() == 1 { specs[0].name().to_string() } else { "multi-box".into() };
+        self.open_prompt(PromptKind::InitDir, format!("./{dir}"));
+    }
+
+    fn prepare_vagrantfile(&mut self, dir: PathBuf) {
+        let specs = self.specs();
+        let content = actions::vagrantfile(&specs);
+        let path = dir.join("Vagrantfile");
+        let mut lines: Vec<String> = Vec::new();
+        if path.exists() {
+            lines.push(format!("⚠ {} exists and will be OVERWRITTEN.", path.display()));
+            lines.push(String::new());
+        }
+        lines.extend(content.lines().map(str::to_string));
+        self.modal = Some(Modal::Confirm {
+            title: format!("Write {}?", path.display()),
+            lines,
+            action: Pending::WriteVagrantfile { path, content },
+        });
+    }
+
+    fn ask_download(&mut self) {
+        let Some(d) = &self.detail else { return };
+        let (Some(v), Some(p)) = (d.version(), d.provider()) else {
+            self.status = "pick a version and provider first".into();
+            return;
+        };
+        if p.url().is_none() {
+            self.status = "this provider has no download URL".into();
+            return;
+        }
+        let path = actions::download_path(&self.download_root, &d.tag, &v.version, &p.name, p.arch());
+        self.open_prompt(PromptKind::DownloadPath, path.display().to_string());
+    }
+
+    fn start_download(&mut self, dest: PathBuf) {
+        let Some(d) = &self.detail else { return };
+        let (Some(v), Some(p)) = (d.version(), d.provider()) else { return };
+        let Some(url) = p.url().map(str::to_string) else { return };
+        let label = format!("download {} {} {}/{}", d.tag, v.version, p.name, p.arch());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = self.push_job(label, Some(cancel.clone()));
+        self.log.push(format!("GET {url} -> {}", dest.display()));
+        jobs::spawn_download(self.client.clone(), self.tx.clone(), id, url, dest, cancel);
+        self.status = "download started (C on box page cancels)".into();
+    }
+
+    fn ask_box_add(&mut self) {
+        let Some(d) = &self.detail else { return };
+        let (Some(v), Some(p)) = (d.version(), d.provider()) else {
+            self.status = "pick a version and provider first".into();
+            return;
+        };
+        let args = actions::box_add_args(&d.tag, &v.version, &p.name, p.arch());
+        let cmd = actions::shell_join("vagrant", &args);
+        if self.vagrant_bin.is_none() {
+            self.modal = Some(Modal::Message {
+                title: "vagrant not found on PATH".into(),
+                lines: vec!["Run this yourself once Vagrant is installed:".into(), String::new(), cmd],
+            });
+            return;
+        }
+        self.modal = Some(Modal::Confirm {
+            title: "Add box to the local Vagrant box store?".into(),
+            lines: vec![cmd],
+            action: Pending::BoxAdd { args, label: format!("box add {} {}", d.tag, v.version) },
+        });
+    }
+
+    fn ask_export(&mut self) {
+        if self.specs().is_empty() {
+            self.status = "nothing selected".into();
+            return;
+        }
+        self.open_prompt(PromptKind::ExportDir, "./export".into());
+    }
+
+    fn prepare_export(&mut self, dest: String) {
+        let exports: Vec<ExportSpec> = if self.screen == Screen::Detail {
+            self.specs()
+                .into_iter()
+                .filter_map(|s| {
+                    let (u, n) = s.tag.split_once('/')?;
+                    Some(ExportSpec {
+                        registry: u.into(),
+                        boxes: vec![n.into()],
+                        version: s.version,
+                        provider: s.provider,
+                        arch: s.arch,
+                    })
+                })
+                .collect()
+        } else {
+            let mut ex = actions::group_exports(&self.targets());
+            for e in &mut ex {
+                e.provider = self.provider.map(str::to_string);
+                e.arch = self.arch.map(str::to_string);
+            }
+            ex
+        };
+        let runs: Vec<Vec<String>> = exports.iter().map(|e| actions::export_args(e, &dest)).collect();
+        let shown: Vec<String> = runs
+            .iter()
+            .map(|a| actions::shell_join("vagrant-registry-export", a))
+            .collect();
+        match self.export_bin.clone() {
+            Some(program) => {
+                let mut lines = shown;
+                lines.push(String::new());
+                lines.push("Box files can be several GiB each.".into());
+                self.modal = Some(Modal::Confirm {
+                    title: format!("Run {} export(s)?", runs.len()),
+                    lines,
+                    action: Pending::RunExports { program, runs },
+                });
+            }
+            None => {
+                self.log.extend(shown.iter().cloned());
+                let mut lines = vec![
+                    "vagrant-registry-export is not on PATH. Get it from".into(),
+                    "https://github.com/hashicorp/vagrant-registry-export/releases".into(),
+                    "then run (also copied to the log, key l):".into(),
+                    String::new(),
+                ];
+                lines.extend(shown);
+                self.modal = Some(Modal::Message { title: "Export commands".into(), lines });
+            }
+        }
+    }
+
+    fn push_job(&mut self, label: String, cancel: Option<Arc<AtomicBool>>) -> usize {
+        self.jobs.push(Job {
+            label,
+            done: 0,
+            total: None,
+            state: JobState::Running,
+            last_line: None,
+            cancel,
+        });
+        self.jobs.len() - 1
+    }
+
+    fn run_pending(&mut self, p: Pending) {
+        match p {
+            Pending::WriteVagrantfile { path, content } => {
+                let res = path
+                    .parent()
+                    .map(|d| std::fs::create_dir_all(d))
+                    .unwrap_or(Ok(()))
+                    .and_then(|_| std::fs::write(&path, content));
+                match res {
+                    Ok(()) => {
+                        self.status = format!("wrote {}", path.display());
+                        self.log.push(self.status.clone());
+                    }
+                    Err(e) => self.error(format!("writing {}: {e}", path.display())),
+                }
+            }
+            Pending::RunExports { program, runs } => {
+                for args in runs {
+                    let label = format!("export {}", args.get(2).cloned().unwrap_or_default());
+                    let id = self.push_job(label, None);
+                    self.log.push(actions::shell_join(&program.display().to_string(), &args));
+                    jobs::spawn_command(self.tx.clone(), id, program.clone(), args, None);
+                }
+                self.status = "export started".into();
+            }
+            Pending::BoxAdd { args, label } => {
+                let Some(program) = self.vagrant_bin.clone() else { return };
+                let id = self.push_job(label, None);
+                jobs::spawn_command(self.tx.clone(), id, program, args, None);
+                self.status = "vagrant box add started".into();
+            }
+        }
+    }
+
+    pub fn running_jobs(&self) -> usize {
+        self.jobs.iter().filter(|j| j.state == JobState::Running).count()
+    }
+}
+
+fn cycle(options: &'static [&'static str], cur: Option<&'static str>) -> Option<&'static str> {
+    match cur {
+        None => options.first().copied(),
+        Some(c) => {
+            let i = options.iter().position(|o| *o == c)?;
+            options.get(i + 1).copied()
+        }
+    }
+}
+
+/// Compares dotted versions numerically where possible (`10.0` > `9.1`).
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa: Vec<&str> = a.split(['.', '-']).collect();
+    let pb: Vec<&str> = b.split(['.', '-']).collect();
+    for (x, y) in pa.iter().zip(pb.iter()) {
+        let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(m), Ok(n)) => m.cmp(&n),
+            _ => x.cmp(y),
+        };
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    pa.len().cmp(&pb.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    fn row(tag: &str, downloads: u64, version: &str, providers: &[(&str, &str)]) -> BoxSummary {
+        let (u, n) = tag.split_once('/').unwrap();
+        BoxSummary {
+            tag: tag.into(),
+            username: u.into(),
+            name: n.into(),
+            downloads,
+            short_description: Some(format!("desc of {n}")),
+            current_version: Some(Version {
+                version: version.into(),
+                providers: providers
+                    .iter()
+                    .map(|(p, a)| Provider {
+                        name: p.to_string(),
+                        architecture: Some(a.to_string()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn app() -> App {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut a = App::new(Client::new().unwrap(), tx, String::new(), PathBuf::from("dl"));
+        a.rows = vec![
+            row("bento/ubuntu", 100, "9.1", &[("virtualbox", "amd64")]),
+            row("generic/debian", 300, "10.0", &[("libvirt", "amd64"), ("virtualbox", "arm64")]),
+            row("bento/alma", 200, "2.0", &[("vmware_desktop", "arm64")]),
+        ];
+        a.rebuild_view();
+        a
+    }
+
+    fn tags(a: &App) -> Vec<&str> {
+        a.view.iter().map(|&i| a.rows[i].tag.as_str()).collect()
+    }
+
+    #[test]
+    fn sorts_and_filters() {
+        let mut a = app();
+        assert_eq!(tags(&a), vec!["generic/debian", "bento/alma", "bento/ubuntu"]);
+        a.sort = SortCol::Name;
+        a.descending = false;
+        a.rebuild_view();
+        assert_eq!(tags(&a), vec!["bento/alma", "bento/ubuntu", "generic/debian"]);
+        a.sort = SortCol::Version;
+        a.descending = true;
+        a.rebuild_view();
+        assert_eq!(tags(&a), vec!["generic/debian", "bento/ubuntu", "bento/alma"]);
+        a.filter = "BENTO".into();
+        a.rebuild_view();
+        assert_eq!(tags(&a), vec!["bento/ubuntu", "bento/alma"]);
+        a.filter.clear();
+        a.arch = Some("arm64");
+        a.rebuild_view();
+        assert_eq!(tags(&a), vec!["generic/debian", "bento/alma"]);
+        a.provider = Some("virtualbox");
+        a.rebuild_view();
+        assert_eq!(tags(&a), vec!["generic/debian"]);
+    }
+
+    #[test]
+    fn selection_and_specs() {
+        let mut a = app();
+        // Highlighted row is the target when nothing is marked.
+        assert_eq!(a.targets(), vec!["generic/debian"]);
+        a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+        a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(a.selected.len(), 2);
+        let specs = a.specs();
+        assert_eq!(specs.len(), 2);
+        let alma = specs.iter().find(|s| s.tag == "bento/alma").unwrap();
+        assert_eq!(alma.provider.as_deref(), Some("vmware_desktop"));
+        assert_eq!(alma.version.as_deref(), Some("2.0"));
+        a.on_key(KeyEvent::from(KeyCode::Char('c')));
+        assert!(a.selected.is_empty());
+    }
+
+    #[test]
+    fn version_ordering() {
+        assert_eq!(version_cmp("10.0", "9.1"), Ordering::Greater);
+        assert_eq!(version_cmp("202606.01.0", "202510.26.0"), Ordering::Greater);
+        assert_eq!(version_cmp("1.0", "1.0.1"), Ordering::Less);
+    }
+
+    #[test]
+    fn provider_cycle_wraps_to_none() {
+        let mut p = None;
+        for _ in 0..PROVIDERS.len() {
+            p = cycle(PROVIDERS, p);
+            assert!(p.is_some());
+        }
+        assert_eq!(cycle(PROVIDERS, p), None);
+    }
+}
