@@ -14,7 +14,11 @@ const ACCENT: Color = Color::Cyan;
 const MARK: Color = Color::Yellow;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let jobs_h = if app.jobs.is_empty() { 0 } else { (app.jobs.len().min(4) + 2) as u16 };
+    let jobs_h = if app.jobs.is_empty() {
+        0
+    } else {
+        (app.jobs.len().min(4) + 2) as u16
+    };
     let [header, body, jobs, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(5),
@@ -62,15 +66,18 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Source::User(u) => format!("user: {u}"),
     };
     let mut spans = vec![
-        Span::styled(" Vagrant Registry Browser ", Style::new().bg(ACCENT).fg(Color::Black).bold()),
+        Span::styled(
+            " Vagrant Registry Browser ",
+            Style::new().bg(ACCENT).fg(Color::Black).bold(),
+        ),
         Span::raw("  "),
         Span::styled(src, Style::new().fg(ACCENT)),
     ];
-    if app.screen == Screen::Detail {
-        if let Some(d) = &app.detail {
-            spans.push(Span::raw("  ›  "));
-            spans.push(Span::styled(d.tag.clone(), Style::new().bold()));
-        }
+    if app.screen == Screen::Detail
+        && let Some(d) = &app.detail
+    {
+        spans.push(Span::raw("  ›  "));
+        spans.push(Span::styled(d.tag.clone(), Style::new().bold()));
     }
     if app.loading {
         spans.push(Span::styled("  ⟳ loading", Style::new().fg(MARK)));
@@ -79,7 +86,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn sort_label(app: &App) -> String {
-    format!("{} {}", app.sort.label(), if app.descending { "↓" } else { "↑" })
+    format!(
+        "{} {}",
+        app.sort.label(),
+        if app.descending { "↓" } else { "↑" }
+    )
 }
 
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
@@ -118,7 +129,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|&i| {
             let b = &app.rows[i];
             let marked = app.selected.contains(&b.tag);
-            let date = if app.sort == SortCol::Created { &b.created_at } else { &b.updated_at };
+            let date = if app.sort == SortCol::Created {
+                &b.created_at
+            } else {
+                &b.updated_at
+            };
             let row = Row::new(vec![
                 Cell::from(if marked { "●" } else { " " }).style(Style::new().fg(MARK)),
                 Cell::from(b.tag.clone()),
@@ -128,7 +143,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(b.provider_names().join(",")),
                 Cell::from(b.short_desc().replace(['\r', '\n'], " ")),
             ]);
-            if marked { row.style(Style::new().fg(MARK)) } else { row }
+            if marked {
+                row.style(Style::new().fg(MARK))
+            } else {
+                row
+            }
         })
         .collect();
 
@@ -145,9 +164,20 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     if !app.selected.is_empty() {
         filters.push(format!("{} marked", app.selected.len()));
     }
-    let title = format!(" Boxes {}/{}{} ", app.view.len(), app.rows.len(), if app.has_more { "+" } else { "" });
+    let title = format!(
+        " Boxes {}/{}{} ",
+        app.view.len(),
+        app.rows.len(),
+        if app.has_more { "+" } else { "" }
+    );
 
-    let tag_w = app.view.iter().map(|&i| app.rows[i].tag.chars().count()).max().unwrap_or(10).clamp(10, 36) as u16;
+    let tag_w = app
+        .view
+        .iter()
+        .map(|&i| app.rows[i].tag.chars().count())
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 36) as u16;
     let table = Table::new(
         rows,
         [
@@ -167,7 +197,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
             .title(title.bold())
             .title_bottom(Line::from(format!(" {} ", filters.join(" · "))).right_aligned()),
     )
-    .row_highlight_style(Style::new().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+    .row_highlight_style(
+        Style::new()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    )
     .highlight_symbol("▶ ")
     .column_spacing(1);
     f.render_stateful_widget(table, table_area, &mut app.table);
@@ -178,13 +212,22 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn kv<'a>(k: &'a str, v: String) -> Line<'a> {
-    Line::from(vec![Span::styled(format!("{k:<11}"), Style::new().fg(Color::Gray)), Span::raw(v)])
+    Line::from(vec![
+        Span::styled(format!("{k:<11}"), Style::new().fg(Color::Gray)),
+        Span::raw(v),
+    ])
 }
 
 fn draw_info(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().border_type(BorderType::Rounded).title(" Info ");
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(" Info ");
     let Some(b) = app.current_row() else {
-        let msg = if app.loading { "loading…" } else { "no boxes — press / to search" };
+        let msg = if app.loading {
+            "loading…"
+        } else {
+            "no boxes — press / to search"
+        };
         f.render_widget(Paragraph::new(msg).block(block), area);
         return;
     };
@@ -196,14 +239,26 @@ fn draw_info(f: &mut Frame, app: &App, area: Rect) {
         kv("updated", short_date(b.updated_at.as_deref())),
     ];
     if let Some(v) = &b.current_version {
-        let provs: Vec<String> = v.providers.iter().map(|p| format!("{}/{}", p.name, p.arch())).collect();
+        let provs: Vec<String> = v
+            .providers
+            .iter()
+            .map(|p| format!("{}/{}", p.name, p.arch()))
+            .collect();
         lines.push(kv("providers", provs.join(", ")));
     }
     lines.push(Line::raw(""));
     lines.extend(Text::raw(b.short_desc().replace('\r', "")).lines);
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled("Enter: open page · o: open in browser", Style::new().fg(Color::Gray))));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+    lines.push(Line::from(Span::styled(
+        "Enter: open page · o: open in browser",
+        Style::new().fg(Color::Gray),
+    )));
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
 }
 
 fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
@@ -211,14 +266,21 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::bordered().border_type(BorderType::Rounded);
     let Some(b) = d.data.clone() else {
         let msg = match &d.error {
-            Some(e) => Line::from(Span::styled(format!("error: {e}"), Style::new().fg(Color::Red))),
+            Some(e) => Line::from(Span::styled(
+                format!("error: {e}"),
+                Style::new().fg(Color::Red),
+            )),
             None => Line::raw(format!("loading {}…", d.tag)),
         };
-        f.render_widget(Paragraph::new(msg).block(block.title(format!(" {} ", d.tag))), area);
+        f.render_widget(
+            Paragraph::new(msg).block(block.title(format!(" {} ", d.tag))),
+            area,
+        );
         return;
     };
 
-    let [top, bottom] = Layout::vertical([Constraint::Percentage(45), Constraint::Min(8)]).areas(area);
+    let [top, bottom] =
+        Layout::vertical([Constraint::Percentage(45), Constraint::Min(8)]).areas(area);
     let [meta, desc] = Layout::horizontal([Constraint::Length(46), Constraint::Min(30)]).areas(top);
 
     // Overview
@@ -239,22 +301,33 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         kv("archs", b.arch_names().join(", ")),
         Line::raw(""),
         Line::from(Span::styled("vagrant init", Style::new().fg(Color::Gray))),
-        Line::from(Span::styled(format!("  vagrant init {}", b.tag), Style::new().fg(Color::Green))),
+        Line::from(Span::styled(
+            format!("  vagrant init {}", b.tag),
+            Style::new().fg(Color::Green),
+        )),
     ];
-    lines.push(Line::from(Span::styled(b.portal_url(), Style::new().fg(Color::Blue).underlined())));
+    lines.push(Line::from(Span::styled(
+        b.portal_url(),
+        Style::new().fg(Color::Blue).underlined(),
+    )));
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().border_type(BorderType::Rounded).title(" Overview ")),
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .title(" Overview "),
+        ),
         meta,
     );
 
     // Description: box description, then the selected version's notes.
     let mut text = b.description_markdown.clone().unwrap_or_default();
-    if let Some(v) = d.version() {
-        if let Some(vd) = v.description_markdown.as_deref().filter(|s| !s.trim().is_empty()) {
-            text += &format!("\n\n── v{} ──\n{vd}", v.version);
-        }
+    if let Some(v) = d.version()
+        && let Some(vd) = v
+            .description_markdown
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        text += &format!("\n\n── v{} ──\n{vd}", v.version);
     }
     let text = text.replace('\r', "");
     f.render_widget(
@@ -271,9 +344,14 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     );
 
     // Versions + providers
-    let [vers_area, prov_area] = Layout::horizontal([Constraint::Length(34), Constraint::Min(40)]).areas(bottom);
+    let [vers_area, prov_area] =
+        Layout::horizontal([Constraint::Length(34), Constraint::Min(40)]).areas(bottom);
     let focus_style = |f: Focus| {
-        if d.focus == f { Style::new().fg(ACCENT) } else { Style::new() }
+        if d.focus == f {
+            Style::new().fg(ACCENT)
+        } else {
+            Style::new()
+        }
     };
     let items: Vec<ListItem> = d
         .version_list(&b)
@@ -286,7 +364,10 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
                 Style::new().fg(Color::Gray),
             ));
             if !status.is_empty() && status != "active" {
-                spans.push(Span::styled(format!(" {status}"), Style::new().fg(Color::Red)));
+                spans.push(Span::styled(
+                    format!(" {status}"),
+                    Style::new().fg(Color::Red),
+                ));
             }
             ListItem::new(Line::from(spans))
         })
@@ -300,7 +381,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         )
         .highlight_style(Style::new().bg(Color::DarkGray).bold())
         .highlight_symbol("▶ ");
-    let mut vstate = d.versions.clone();
+    let mut vstate = d.versions;
     f.render_stateful_widget(list, vers_area, &mut vstate);
     d.versions = vstate;
 
@@ -317,12 +398,15 @@ fn draw_providers(f: &mut Frame, d: &mut Detail, area: Rect, border: Style) {
         .border_type(BorderType::Rounded)
         .title(title)
         .border_style(border)
-        .title_bottom(Line::from(" d download · b box add · i Vagrantfile · x export ").right_aligned());
+        .title_bottom(
+            Line::from(" d download · b box add · i Vagrantfile · x export ").right_aligned(),
+        );
     let Some(v) = version else {
         f.render_widget(block, area);
         return;
     };
-    let [table_area, url_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).areas(block.inner(area));
+    let [table_area, url_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).areas(block.inner(area));
     f.render_widget(block, area);
 
     let header = Row::new(["Provider", "Arch", "Default", "Hosted", "Checksum"])
@@ -334,9 +418,19 @@ fn draw_providers(f: &mut Frame, d: &mut Detail, area: Rect, border: Style) {
             Row::new(vec![
                 p.name.clone(),
                 p.arch().to_string(),
-                if p.default_architecture { "✔".into() } else { String::new() },
-                if p.hosted { "yes".into() } else { "external".into() },
-                p.checksum().map(|(k, s)| format!("{k}:{s}")).unwrap_or_else(|| "-".into()),
+                if p.default_architecture {
+                    "✔".into()
+                } else {
+                    String::new()
+                },
+                if p.hosted {
+                    "yes".into()
+                } else {
+                    "external".into()
+                },
+                p.checksum()
+                    .map(|(k, s)| format!("{k}:{s}"))
+                    .unwrap_or_else(|| "-".into()),
             ])
         })
         .collect();
@@ -364,7 +458,10 @@ fn draw_providers(f: &mut Frame, d: &mut Detail, area: Rect, border: Style) {
     // URLs have no spaces to wrap at, so break them by width.
     let w = url_area.width.max(1) as usize;
     let chars: Vec<char> = url.chars().collect();
-    let lines: Vec<Line> = chars.chunks(w).map(|c| Line::raw(c.iter().collect::<String>())).collect();
+    let lines: Vec<Line> = chars
+        .chunks(w)
+        .map(|c| Line::raw(c.iter().collect::<String>()))
+        .collect();
     f.render_widget(Paragraph::new(lines).fg(Color::Blue), url_area);
 }
 
@@ -377,8 +474,13 @@ fn draw_jobs(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, area);
     let start = app.jobs.len().saturating_sub(inner.height as usize);
     for (row, job) in app.jobs[start..].iter().enumerate() {
-        let r = Rect { y: inner.y + row as u16, height: 1, ..inner };
-        let [label_area, bar_area] = Layout::horizontal([Constraint::Percentage(45), Constraint::Fill(1)]).areas(r);
+        let r = Rect {
+            y: inner.y + row as u16,
+            height: 1,
+            ..inner
+        };
+        let [label_area, bar_area] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Fill(1)]).areas(r);
         f.render_widget(Paragraph::new(job.label.clone()), label_area);
         match &job.state {
             JobState::Running => match job.total {
@@ -393,32 +495,50 @@ fn draw_jobs(f: &mut Frame, app: &App, area: Rect) {
                     );
                 }
                 _ => {
-                    let s = job
-                        .last_line
-                        .clone()
-                        .unwrap_or_else(|| if job.done > 0 { human_bytes(job.done) } else { "running…".into() });
+                    let s = job.last_line.clone().unwrap_or_else(|| {
+                        if job.done > 0 {
+                            human_bytes(job.done)
+                        } else {
+                            "running…".into()
+                        }
+                    });
                     f.render_widget(Paragraph::new(s).fg(MARK), bar_area);
                 }
             },
-            JobState::Done(s) => f.render_widget(Paragraph::new(format!("✔ {s}")).fg(Color::Green), bar_area),
-            JobState::Failed(e) => f.render_widget(Paragraph::new(format!("✘ {e}")).fg(Color::Red), bar_area),
+            JobState::Done(s) => {
+                f.render_widget(Paragraph::new(format!("✔ {s}")).fg(Color::Green), bar_area)
+            }
+            JobState::Failed(e) => {
+                f.render_widget(Paragraph::new(format!("✘ {e}")).fg(Color::Red), bar_area)
+            }
         }
     }
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let keys = match app.screen {
-        Screen::List => "/ search  f filter  s sort  r reverse  p provider  a arch  u user  space mark  v all  Enter open  i Vagrantfile  x export  ? help  q quit",
-        Screen::Detail => "Tab focus  ↑↓ move  d download  b box add  i Vagrantfile  x export  o browser  U user's boxes  C cancel  Esc back  ? help",
+        Screen::List => {
+            "/ search  f filter  s sort  r reverse  p provider  a arch  u user  space mark  v all  Enter open  i Vagrantfile  x export  ? help  q quit"
+        }
+        Screen::Detail => {
+            "Tab focus  ↑↓ move  d download  b box add  i Vagrantfile  x export  o browser  U user's boxes  C cancel  Esc back  ? help"
+        }
     };
-    let [status, help] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let [status, help] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let status_style = if app.status.starts_with("error") || app.status.starts_with('✘') {
         Style::new().fg(Color::Red)
     } else {
         Style::new().fg(Color::Gray)
     };
-    f.render_widget(Paragraph::new(app.status.clone()).style(status_style), status);
-    f.render_widget(Paragraph::new(keys).style(Style::new().fg(Color::DarkGray)), help);
+    f.render_widget(
+        Paragraph::new(app.status.clone()).style(status_style),
+        status,
+    );
+    f.render_widget(
+        Paragraph::new(keys).style(Style::new().fg(Color::DarkGray)),
+        help,
+    );
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -427,7 +547,10 @@ const HELP: &[(&str, &str)] = &[
     ("f", "filter loaded rows by text (Esc clears)"),
     ("s / r", "cycle sort column / reverse order"),
     ("p / a", "cycle provider / architecture filter"),
-    ("u / U", "browse a user's boxes / the highlighted box's owner"),
+    (
+        "u / U",
+        "browse a user's boxes / the highlighted box's owner",
+    ),
     ("n", "load next page (also at the bottom of the list)"),
     ("space / v / c", "mark box / mark all visible / clear marks"),
     ("Enter", "open box page"),
@@ -440,7 +563,10 @@ const HELP: &[(&str, &str)] = &[
     ("Tab", "switch between versions and providers"),
     ("d", "download the selected provider's .box file"),
     ("b", "vagrant box add for the selected version/provider"),
-    ("i / x", "Vagrantfile / export for the selected version/provider"),
+    (
+        "i / x",
+        "Vagrantfile / export for the selected version/provider",
+    ),
     ("C", "cancel running downloads"),
     ("Esc", "back to the list"),
     ("", ""),
@@ -458,7 +584,10 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal) {
                     if v.is_empty() {
                         Line::from(Span::styled(k.to_string(), Style::new().fg(ACCENT).bold()))
                     } else {
-                        Line::from(vec![Span::styled(format!("  {k:<16}"), Style::new().bold()), Span::raw(*v)])
+                        Line::from(vec![
+                            Span::styled(format!("  {k:<16}"), Style::new().bold()),
+                            Span::raw(*v),
+                        ])
                     }
                 })
                 .collect(),
@@ -484,7 +613,9 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal) {
         ),
     };
     let area = f.area();
-    let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2)).max(5);
+    let h = (lines.len() as u16 + 2)
+        .min(area.height.saturating_sub(2))
+        .max(5);
     let rect = centered(area, 90, h);
     f.render_widget(Clear, rect);
     let block = Block::default()
@@ -495,8 +626,18 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal) {
         .title_bottom(Line::from(hint).right_aligned());
     // Keep the tail of long content (the log) in view.
     let inner_h = rect.inner(Margin::new(1, 1)).height as usize;
-    let scroll = if matches!(m, Modal::Log) { lines.len().saturating_sub(inner_h) as u16 } else { 0 };
-    f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((scroll, 0)), rect);
+    let scroll = if matches!(m, Modal::Log) {
+        lines.len().saturating_sub(inner_h) as u16
+    } else {
+        0
+    };
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        rect,
+    );
 }
 
 fn centered(area: Rect, width_pct: u16, height: u16) -> Rect {
@@ -533,7 +674,12 @@ mod tests {
     #[test]
     fn renders_list_and_detail() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(Client::new().unwrap(), tx, "ubuntu".into(), PathBuf::from("dl"));
+        let mut app = App::new(
+            Client::new().unwrap(),
+            tx,
+            "ubuntu".into(),
+            PathBuf::from("dl"),
+        );
         let b = BoxSummary {
             tag: "bento/ubuntu-26.04".into(),
             username: "bento".into(),
@@ -562,7 +708,9 @@ mod tests {
         assert!(s.contains("4,321"));
         assert!(s.contains("Boxes 1/1"));
 
-        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
         assert_eq!(app.screen, Screen::Detail);
         app.detail.as_mut().unwrap().data = Some(b);
         term.draw(|f| draw(f, &mut app)).unwrap();

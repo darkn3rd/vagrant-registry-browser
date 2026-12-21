@@ -1,4 +1,4 @@
-# vagrant_registry_browser
+# Vagrant Registry Browser
 
 Terminal UI (ratatui) for browsing the public Vagrant box registry
 (`vagrantcloud.com/api/v2`, the API behind
@@ -7,6 +7,19 @@ Terminal UI (ratatui) for browsing the public Vagrant box registry
 ```
 cargo run --release -- [QUERY] [--user ORG] [--download-dir DIR] [--export-bin PATH]
 ```
+
+## Setup
+
+[mise](https://mise.jdx.dev) installs the dev tools listed in `mise.toml`:
+Rust with rustfmt and clippy, and `vagrant-registry-export`. On MSYS2 it also
+installs winpty with pacman.
+
+```
+mise install
+mise run doctor    # checks tools, Vagrant, winpty and the registry API
+```
+
+Run `mise activate` in your shell profile to put these tools on `PATH`.
 
 ## What it does
 
@@ -29,9 +42,21 @@ cargo run --release -- [QUERY] [--user ORG] [--download-dir DIR] [--export-bin P
 Every write and every command asks for confirmation first. Press `?` for
 all keys and `l` for the log.
 
-## Tests
+## MSYS2 / Git Bash (mintty)
+
+mintty does not pass key presses to Windows console programs. When the app
+sees it is running in mintty, it re-runs itself under `winpty`, so install
+that first in MSYS2 (`mise install` does it, or `pacman -S winpty`; Git
+Bash already has it). Windows
+Terminal needs none of this. Set `VRB_NO_WINPTY=1` to turn the relaunch off.
+
+## Build and run
+
+`make` builds, runs and releases; it does not install anything.
 
 ```
-cargo test                 # offline
-cargo test -- --ignored    # also hits the live registry
+make build | release | run ARGS="--user bento"
+make test                  # offline tests
+make test-live             # also hits the live registry
+make check                 # fmt-check, lint (clippy) and test
 ```

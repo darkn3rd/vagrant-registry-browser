@@ -191,7 +191,10 @@ pub struct Client {
 impl Client {
     pub fn new() -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
-            .user_agent(concat!("vagrant_registry_browser/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!(
+                "vagrant_registry_browser/",
+                env!("CARGO_PKG_VERSION")
+            ))
             .connect_timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {
@@ -205,7 +208,11 @@ impl Client {
         &self.http
     }
 
-    fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str, query: &[(&str, String)]) -> Result<T> {
+    fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, String)],
+    ) -> Result<T> {
         let resp = self
             .http
             .get(url)
@@ -224,7 +231,10 @@ impl Client {
         let mut q: Vec<(&str, String)> = vec![
             ("q", p.query.clone()),
             ("sort", p.sort.as_param().to_string()),
-            ("order", if p.descending { "desc" } else { "asc" }.to_string()),
+            (
+                "order",
+                if p.descending { "desc" } else { "asc" }.to_string(),
+            ),
             ("limit", p.limit.to_string()),
             ("page", p.page.to_string()),
         ];
@@ -291,7 +301,8 @@ mod tests {
     #[test]
     fn numeric_downloads() {
         let b: BoxSummary =
-            serde_json::from_str(r#"{"tag":"a/b","username":"a","name":"b","downloads":42}"#).unwrap();
+            serde_json::from_str(r#"{"tag":"a/b","username":"a","name":"b","downloads":42}"#)
+                .unwrap();
         assert_eq!(b.downloads, 42);
     }
 

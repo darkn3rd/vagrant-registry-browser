@@ -1,6 +1,7 @@
 mod actions;
 mod api;
 mod app;
+mod console;
 mod jobs;
 mod ui;
 
@@ -34,6 +35,9 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(code) = console::relaunch_if_needed()? {
+        std::process::exit(code);
+    }
     let client = api::Client::new()?;
     let (tx, rx) = mpsc::channel();
     let mut app = app::App::new(client, tx, cli.query, cli.download_dir);
@@ -48,15 +52,19 @@ fn main() -> Result<()> {
     res
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App, rx: &mpsc::Receiver<jobs::Msg>) -> Result<()> {
+fn run(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut app::App,
+    rx: &mpsc::Receiver<jobs::Msg>,
+) -> Result<()> {
     while !app.quit {
         terminal.draw(|f| ui::draw(f, app))?;
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(k) = event::read()? {
-                // Windows also reports key releases.
-                if k.kind == KeyEventKind::Press {
-                    app.on_key(k);
-                }
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(k) = event::read()?
+        {
+            // Windows also reports key releases.
+            if k.kind == KeyEventKind::Press {
+                app.on_key(k);
             }
         }
         while let Ok(m) = rx.try_recv() {
