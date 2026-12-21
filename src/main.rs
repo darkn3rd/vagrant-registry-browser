@@ -3,6 +3,7 @@ mod api;
 mod app;
 mod console;
 mod jobs;
+mod pattern;
 mod ui;
 
 use anyhow::Result;

@@ -26,6 +26,17 @@ Run `mise activate` in your shell profile to put these tools on `PATH`.
 - Search the registry, page through results, sort (downloads, updated,
   created, name, version), filter by provider, architecture and text.
 - List every box of one user or org (`u`, or `--user bento`).
+- Search within one group from `/` (or the `QUERY` argument):
+
+  | Type                  | Shows                                           |
+  |-----------------------|-------------------------------------------------|
+  | `bento/` or `^bento`  | every box in `bento`                            |
+  | `bento/ubuntu*26.04*` | boxes in `bento` whose names match              |
+  | `ubuntu*26.04*`       | registry search, then only names that match     |
+  | `bento/ubuntu-26.04`  | that box's page                                 |
+
+  `*` matches any run of characters, `?` one character; case is ignored.
+  Press `s` to sort by updated or created to see the newest first.
 - Mark several boxes (`space`, `v`) and act on all of them at once.
 - Box page: versions, providers per version, architectures, checksums,
   download URLs and descriptions.

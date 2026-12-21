@@ -63,6 +63,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let src = match &app.source {
         Source::Search if app.query.is_empty() => "search: (all)".to_string(),
         Source::Search => format!("search: {}", app.query),
+        Source::User(u) if app.glob.is_some() => format!("group: {u}"),
         Source::User(u) => format!("user: {u}"),
     };
     let mut spans = vec![
@@ -157,6 +158,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     }
     if let Some(a) = app.arch {
         filters.push(format!("arch: {a}"));
+    }
+    if let Some(g) = &app.glob {
+        filters.push(format!("match: {g}"));
     }
     if !app.filter.is_empty() {
         filters.push(format!("filter: \"{}\"", app.filter));
@@ -543,7 +547,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 
 const HELP: &[(&str, &str)] = &[
     ("List", ""),
-    ("/", "search the registry (type user/name to jump to a box)"),
+    ("/", "search the registry; user/name jumps to a box"),
+    ("", "  bento/ or ^bento: every box in a group"),
+    ("", "  bento/ubuntu*26.04*: a group, names matching * and ?"),
+    ("", "  ubuntu*26.04*: search all groups, names matching"),
     ("f", "filter loaded rows by text (Esc clears)"),
     ("s / r", "cycle sort column / reverse order"),
     ("p / a", "cycle provider / architecture filter"),
