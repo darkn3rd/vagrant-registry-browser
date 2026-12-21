@@ -9,6 +9,10 @@ rust = { version = "1.97", components = "rustfmt,clippy", profile = "minimal" }
 # binaries, so give the file an .exe name on Windows.
 "github:hashicorp/vagrant-registry-export" = { version = "latest", bin = "vagrant-registry-export{% if os() == 'windows' %}.exe{% endif %}" }
 
+# Builds release archives and writes .github/workflows/release.yml. Keep this
+# version in step with cargo-dist-version in dist-workspace.toml.
+"github:axodotdev/cargo-dist" = "0.34.0"
+
 [hooks]
 # pacman packages aren't mise tools, so install winpty after the tools.
 postinstall = "bash scripts/msys2-winpty.sh"

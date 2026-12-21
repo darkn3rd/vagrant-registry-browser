@@ -1,7 +1,9 @@
 [package]
-name = "vagrant_registry_browser"
+name = "vrb"
 version = "0.1.0"
 edition = "2024"
+description = "Terminal UI for browsing the public Vagrant box registry"
+repository = "https://github.com/darkn3rd/vagrant-registry-browser"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -15,3 +17,8 @@ serde_json = "1.0.157"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

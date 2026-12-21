@@ -191,10 +191,7 @@ pub struct Client {
 impl Client {
     pub fn new() -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
-            .user_agent(concat!(
-                "vagrant_registry_browser/",
-                env!("CARGO_PKG_VERSION")
-            ))
+            .user_agent(concat!("vrb/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {

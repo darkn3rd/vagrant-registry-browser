@@ -1,0 +1,54 @@
+# Joins the x86_64 and arm64 macOS builds into one universal binary.
+#
+# dist has no universal macOS build, so release.yml calls this as a custom
+# global-artifacts job (see dist-workspace.toml) after the per-target builds.
+# The archive is uploaded as an artifacts-* artifact, which the host job
+# attaches to the GitHub Release with everything else.
+name: Build universal macOS binary
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  universal:
+    runs-on: macos-15
+    env:
+      APP: vrb
+      TARGET: universal-apple-darwin
+    steps:
+      - name: Fetch the macOS builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-build-local-*apple-darwin
+          path: in
+          merge-multiple: true
+      - name: Join them with lipo
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            mkdir -p "x/$arch"
+            tar -xJf "in/$APP-$arch-apple-darwin.tar.xz" -C "x/$arch"
+          done
+          dir="$APP-$TARGET"
+          mkdir -p "$dir" out
+          lipo -create -output "$dir/$APP" \
+            "x/x86_64/$APP-x86_64-apple-darwin/$APP" \
+            "x/aarch64/$APP-aarch64-apple-darwin/$APP"
+          lipo -info "$dir/$APP"
+          "$dir/$APP" --version
+          cp "x/aarch64/$APP-aarch64-apple-darwin/README.md" "$dir/"
+          tar -cJf "out/$dir.tar.xz" "$dir"
+          (cd out && shasum -a 256 "$dir.tar.xz" > "$dir.tar.xz.sha256")
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-universal-apple-darwin
+          path: out/*

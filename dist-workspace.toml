@@ -1,0 +1,27 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = ["shell", "powershell"]
+# Target platforms to build apps for (Rust target-triple syntax)
+# Linux uses musl for a static binary that runs on any distro. Both macOS
+# targets are built so the shell installer can pick one; the custom job below
+# also joins them into a universal binary.
+targets = ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc", "x86_64-apple-darwin", "aarch64-apple-darwin"]
+# Path that installers should place binaries in
+install-path = "CARGO_HOME"
+# Where to host releases
+hosting = "github"
+# Whether to install an updater program
+install-updater = false
+# Builds vrb-universal-apple-darwin.tar.xz (.github/workflows/build-universal-macos.yml)
+global-artifacts-jobs = ["./build-universal-macos"]
+# Build every target on pull requests too, without publishing, so a broken
+# build shows up before a release is tagged
+pr-run-mode = "upload"
