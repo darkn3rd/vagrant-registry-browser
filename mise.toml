@@ -1,0 +1,22 @@
+# Dev tools and setup. `mise install` installs the tools below and, on MSYS2,
+# winpty (see [hooks]). `mise run doctor` checks everything.
+
+[tools]
+# Toolchain with the components `make fmt` and `make lint` use.
+rust = { version = "1.97", components = "rustfmt,clippy", profile = "minimal" }
+
+# Used by the app's export action (key x). The release assets are bare
+# binaries, so give the file an .exe name on Windows.
+"github:hashicorp/vagrant-registry-export" = { version = "latest", bin = "vagrant-registry-export{% if os() == 'windows' %}.exe{% endif %}" }
+
+[hooks]
+# pacman packages aren't mise tools, so install winpty after the tools.
+postinstall = "bash scripts/msys2-winpty.sh"
+
+[tasks.winpty]
+description = "MSYS2 only: install winpty with pacman (mintty needs it for key presses)"
+run = "bash scripts/msys2-winpty.sh"
+
+[tasks.doctor]
+description = "Check dev tools, app dependencies, terminal support and the registry API"
+run = "bash scripts/doctor.sh"
