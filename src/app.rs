@@ -34,7 +34,13 @@ pub enum SortCol {
 }
 
 impl SortCol {
-    pub const ALL: [SortCol; 5] = [SortCol::Downloads, SortCol::Updated, SortCol::Created, SortCol::Name, SortCol::Version];
+    pub const ALL: [SortCol; 5] = [
+        SortCol::Downloads,
+        SortCol::Updated,
+        SortCol::Created,
+        SortCol::Name,
+        SortCol::Version,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -105,17 +111,33 @@ pub struct Prompt {
 
 #[derive(Debug, Clone)]
 pub enum Pending {
-    WriteVagrantfile { path: PathBuf, content: String },
-    RunExports { program: PathBuf, runs: Vec<Vec<String>> },
-    BoxAdd { args: Vec<String>, label: String },
+    WriteVagrantfile {
+        path: PathBuf,
+        content: String,
+    },
+    RunExports {
+        program: PathBuf,
+        runs: Vec<Vec<String>>,
+    },
+    BoxAdd {
+        args: Vec<String>,
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum Modal {
     Help,
     Log,
-    Message { title: String, lines: Vec<String> },
-    Confirm { title: String, lines: Vec<String>, action: Pending },
+    Message {
+        title: String,
+        lines: Vec<String>,
+    },
+    Confirm {
+        title: String,
+        lines: Vec<String>,
+        action: Pending,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +183,9 @@ impl Detail {
     }
 
     pub fn provider(&self) -> Option<&Provider> {
-        self.version()?.providers.get(self.providers.selected().unwrap_or(0))
+        self.version()?
+            .providers
+            .get(self.providers.selected().unwrap_or(0))
     }
 }
 
@@ -259,7 +283,13 @@ impl App {
         self.generation += 1;
         self.loading = true;
         self.status = format!("searching \"{}\"…", self.query);
-        jobs::spawn_search(self.client.clone(), self.tx.clone(), self.search_params(), self.generation, false);
+        jobs::spawn_search(
+            self.client.clone(),
+            self.tx.clone(),
+            self.search_params(),
+            self.generation,
+            false,
+        );
     }
 
     fn load_more(&mut self) {
@@ -269,7 +299,13 @@ impl App {
         self.page += 1;
         self.loading = true;
         self.status = format!("loading page {}…", self.page);
-        jobs::spawn_search(self.client.clone(), self.tx.clone(), self.search_params(), self.generation, true);
+        jobs::spawn_search(
+            self.client.clone(),
+            self.tx.clone(),
+            self.search_params(),
+            self.generation,
+            true,
+        );
     }
 
     pub fn load_user(&mut self, user: String) {
@@ -298,7 +334,11 @@ impl App {
 
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Boxes { generation, append, result } => {
+            Msg::Boxes {
+                generation,
+                append,
+                result,
+            } => {
                 if generation != self.generation {
                     return;
                 }
@@ -308,14 +348,20 @@ impl App {
                         let n = boxes.len();
                         self.has_more = self.source == Source::Search && n as u32 >= PAGE_SIZE;
                         if append {
-                            let known: BTreeSet<String> = self.rows.iter().map(|b| b.tag.clone()).collect();
-                            self.rows.extend(boxes.into_iter().filter(|b| !known.contains(&b.tag)));
+                            let known: BTreeSet<String> =
+                                self.rows.iter().map(|b| b.tag.clone()).collect();
+                            self.rows
+                                .extend(boxes.into_iter().filter(|b| !known.contains(&b.tag)));
                         } else {
                             self.rows = boxes;
                             self.table.select(Some(0));
                         }
                         self.rebuild_view();
-                        self.status = format!("{} boxes loaded{}", self.rows.len(), if self.has_more { " (n: more)" } else { "" });
+                        self.status = format!(
+                            "{} boxes loaded{}",
+                            self.rows.len(),
+                            if self.has_more { " (n: more)" } else { "" }
+                        );
                     }
                     Err(e) => self.error(format!("{e:#}")),
                 }
@@ -323,7 +369,7 @@ impl App {
             Msg::Detail { tag, result } => {
                 if let Some(d) = self.detail.as_mut().filter(|d| d.tag == tag) {
                     match result {
-                        Ok(b) => d.data = Some(b),
+                        Ok(b) => d.data = Some(*b),
                         Err(e) => d.error = Some(format!("{e:#}")),
                     }
                 }
@@ -344,7 +390,10 @@ impl App {
                 if let Some(j) = self.jobs.get_mut(job) {
                     let (state, text) = match result {
                         Ok(s) => (JobState::Done(s.clone()), format!("✔ {}: {s}", j.label)),
-                        Err(e) => (JobState::Failed(format!("{e:#}")), format!("✘ {}: {e:#}", j.label)),
+                        Err(e) => (
+                            JobState::Failed(format!("{e:#}")),
+                            format!("✘ {}: {e:#}", j.label),
+                        ),
                     };
                     j.state = state;
                     j.cancel = None;
@@ -372,8 +421,12 @@ impl App {
                 let text_ok = f.is_empty()
                     || b.tag.to_lowercase().contains(&f)
                     || b.short_desc().to_lowercase().contains(&f);
-                let prov_ok = self.provider.is_none_or(|p| b.provider_names().iter().any(|n| n == p));
-                let arch_ok = self.arch.is_none_or(|a| b.arch_names().iter().any(|n| n == a));
+                let prov_ok = self
+                    .provider
+                    .is_none_or(|p| b.provider_names().iter().any(|n| n == p));
+                let arch_ok = self
+                    .arch
+                    .is_none_or(|a| b.arch_names().iter().any(|n| n == a));
                 text_ok && prov_ok && arch_ok
             })
             .collect();
@@ -393,7 +446,11 @@ impl App {
         let idx = keep
             .and_then(|t| self.view.iter().position(|&i| self.rows[i].tag == t))
             .unwrap_or(0);
-        self.table.select(if self.view.is_empty() { None } else { Some(idx) });
+        self.table.select(if self.view.is_empty() {
+            None
+        } else {
+            Some(idx)
+        });
     }
 
     pub fn current_row(&self) -> Option<&BoxSummary> {
@@ -417,7 +474,9 @@ impl App {
     /// Tags of marked boxes, or the highlighted one when nothing is marked.
     fn targets(&self) -> Vec<String> {
         if self.selected.is_empty() {
-            self.current_row().map(|b| vec![b.tag.clone()]).unwrap_or_default()
+            self.current_row()
+                .map(|b| vec![b.tag.clone()])
+                .unwrap_or_default()
         } else {
             self.selected.iter().cloned().collect()
         }
@@ -451,7 +510,9 @@ impl App {
     }
 
     fn prompt_key(&mut self, k: KeyEvent) {
-        let Some(p) = self.prompt.as_mut() else { return };
+        let Some(p) = self.prompt.as_mut() else {
+            return;
+        };
         match k.code {
             KeyCode::Esc => {
                 if p.kind == PromptKind::Filter {
@@ -471,11 +532,11 @@ impl App {
             KeyCode::Char(c) => p.input.push(c),
             _ => {}
         }
-        if let Some(p) = &self.prompt {
-            if p.kind == PromptKind::Filter {
-                self.filter = p.input.clone();
-                self.rebuild_view();
-            }
+        if let Some(p) = &self.prompt
+            && p.kind == PromptKind::Filter
+        {
+            self.filter = p.input.clone();
+            self.rebuild_view();
         }
     }
 
@@ -484,7 +545,8 @@ impl App {
         match p.kind {
             PromptKind::Search => {
                 // `user/name` jumps straight to a box page.
-                if let Some((u, n)) = crate::api::split_tag(&input).filter(|_| !input.contains(' ')) {
+                if let Some((u, n)) = crate::api::split_tag(&input).filter(|_| !input.contains(' '))
+                {
                     let tag = format!("{u}/{n}");
                     self.query = input;
                     self.open_detail(tag);
@@ -509,16 +571,17 @@ impl App {
         let Some(m) = self.modal.take() else { return };
         match m {
             Modal::Confirm { action, .. } => match k.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.run_pending(action),
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.run_pending(action)
+                }
                 _ => self.status = "cancelled".into(),
             },
-            Modal::Log => match k.code {
-                KeyCode::Char('C') => {
+            Modal::Log => {
+                if let KeyCode::Char('C') = k.code {
                     self.log.clear();
                     self.modal = Some(Modal::Log);
                 }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
@@ -545,7 +608,10 @@ impl App {
             KeyCode::Char('/') => self.open_prompt(PromptKind::Search, self.query.clone()),
             KeyCode::Char('f') => self.open_prompt(PromptKind::Filter, self.filter.clone()),
             KeyCode::Char('u') => {
-                let seed = self.current_row().map(|b| b.username.clone()).unwrap_or_default();
+                let seed = self
+                    .current_row()
+                    .map(|b| b.username.clone())
+                    .unwrap_or_default();
                 self.open_prompt(PromptKind::User, seed)
             }
             KeyCode::Char('U') => {
@@ -559,7 +625,10 @@ impl App {
                 Source::User(u) => self.load_user(u),
             },
             KeyCode::Char('s') => {
-                let i = SortCol::ALL.iter().position(|c| *c == self.sort).unwrap_or(0);
+                let i = SortCol::ALL
+                    .iter()
+                    .position(|c| *c == self.sort)
+                    .unwrap_or(0);
                 self.sort = SortCol::ALL[(i + 1) % SortCol::ALL.len()];
                 self.descending = !matches!(self.sort, SortCol::Name);
                 self.resort();
@@ -589,7 +658,11 @@ impl App {
                 }
             }
             KeyCode::Char('v') => {
-                let all: Vec<String> = self.view.iter().map(|&i| self.rows[i].tag.clone()).collect();
+                let all: Vec<String> = self
+                    .view
+                    .iter()
+                    .map(|&i| self.rows[i].tag.clone())
+                    .collect();
                 if all.iter().all(|t| self.selected.contains(t)) {
                     for t in &all {
                         self.selected.remove(t);
@@ -629,7 +702,11 @@ impl App {
             self.screen = Screen::List;
             return;
         };
-        let nver = d.data.as_ref().map(|b| d.version_list(b).len()).unwrap_or(0);
+        let nver = d
+            .data
+            .as_ref()
+            .map(|b| d.version_list(b).len())
+            .unwrap_or(0);
         let nprov = d.version().map(|v| v.providers.len()).unwrap_or(0);
         let step = |st: Option<usize>, n: usize, delta: i64| -> Option<usize> {
             if n == 0 {
@@ -644,16 +721,27 @@ impl App {
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Char('l') => self.modal = Some(Modal::Log),
             KeyCode::Tab | KeyCode::BackTab => {
-                d.focus = if d.focus == Focus::Versions { Focus::Providers } else { Focus::Versions };
+                d.focus = if d.focus == Focus::Versions {
+                    Focus::Providers
+                } else {
+                    Focus::Versions
+                };
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
-                let delta = if matches!(k.code, KeyCode::Down | KeyCode::Char('j')) { 1 } else { -1 };
+                let delta = if matches!(k.code, KeyCode::Down | KeyCode::Char('j')) {
+                    1
+                } else {
+                    -1
+                };
                 match d.focus {
                     Focus::Versions => {
                         d.versions.select(step(d.versions.selected(), nver, delta));
                         d.providers.select(Some(0));
                     }
-                    Focus::Providers => d.providers.select(step(d.providers.selected(), nprov, delta)),
+                    Focus::Providers => {
+                        d.providers
+                            .select(step(d.providers.selected(), nprov, delta))
+                    }
                 }
             }
             KeyCode::PageDown => d.desc_scroll = d.desc_scroll.saturating_add(5),
@@ -705,17 +793,17 @@ impl App {
     /// What the Vagrantfile / export actions apply to: on the detail page the chosen
     /// version and provider, on the list the marked (or highlighted) boxes.
     fn specs(&self) -> Vec<BoxSpec> {
-        if self.screen == Screen::Detail {
-            if let Some(d) = &self.detail {
-                let v = d.version();
-                let p = d.provider();
-                return vec![BoxSpec {
-                    tag: d.tag.clone(),
-                    version: v.map(|v| v.version.clone()),
-                    provider: p.map(|p| p.name.clone()),
-                    arch: p.map(|p| p.arch().to_string()),
-                }];
-            }
+        if self.screen == Screen::Detail
+            && let Some(d) = &self.detail
+        {
+            let v = d.version();
+            let p = d.provider();
+            return vec![BoxSpec {
+                tag: d.tag.clone(),
+                version: v.map(|v| v.version.clone()),
+                provider: p.map(|p| p.name.clone()),
+                arch: p.map(|p| p.arch().to_string()),
+            }];
         }
         self.targets()
             .into_iter()
@@ -726,7 +814,9 @@ impl App {
                     .map(str::to_string)
                     .or_else(|| row.and_then(|r| r.provider_names().into_iter().next()));
                 BoxSpec {
-                    version: row.map(|r| r.version_str().to_string()).filter(|v| v != "-"),
+                    version: row
+                        .map(|r| r.version_str().to_string())
+                        .filter(|v| v != "-"),
                     provider: prov,
                     arch: self.arch.map(str::to_string),
                     tag,
@@ -741,7 +831,11 @@ impl App {
             self.status = "nothing selected".into();
             return;
         }
-        let dir = if specs.len() == 1 { specs[0].name().to_string() } else { "multi-box".into() };
+        let dir = if specs.len() == 1 {
+            specs[0].name().to_string()
+        } else {
+            "multi-box".into()
+        };
         self.open_prompt(PromptKind::InitDir, format!("./{dir}"));
     }
 
@@ -751,7 +845,10 @@ impl App {
         let path = dir.join("Vagrantfile");
         let mut lines: Vec<String> = Vec::new();
         if path.exists() {
-            lines.push(format!("⚠ {} exists and will be OVERWRITTEN.", path.display()));
+            lines.push(format!(
+                "⚠ {} exists and will be OVERWRITTEN.",
+                path.display()
+            ));
             lines.push(String::new());
         }
         lines.extend(content.lines().map(str::to_string));
@@ -772,14 +869,19 @@ impl App {
             self.status = "this provider has no download URL".into();
             return;
         }
-        let path = actions::download_path(&self.download_root, &d.tag, &v.version, &p.name, p.arch());
+        let path =
+            actions::download_path(&self.download_root, &d.tag, &v.version, &p.name, p.arch());
         self.open_prompt(PromptKind::DownloadPath, path.display().to_string());
     }
 
     fn start_download(&mut self, dest: PathBuf) {
         let Some(d) = &self.detail else { return };
-        let (Some(v), Some(p)) = (d.version(), d.provider()) else { return };
-        let Some(url) = p.url().map(str::to_string) else { return };
+        let (Some(v), Some(p)) = (d.version(), d.provider()) else {
+            return;
+        };
+        let Some(url) = p.url().map(str::to_string) else {
+            return;
+        };
         let label = format!("download {} {} {}/{}", d.tag, v.version, p.name, p.arch());
         let cancel = Arc::new(AtomicBool::new(false));
         let id = self.push_job(label, Some(cancel.clone()));
@@ -799,14 +901,21 @@ impl App {
         if self.vagrant_bin.is_none() {
             self.modal = Some(Modal::Message {
                 title: "vagrant not found on PATH".into(),
-                lines: vec!["Run this yourself once Vagrant is installed:".into(), String::new(), cmd],
+                lines: vec![
+                    "Run this yourself once Vagrant is installed:".into(),
+                    String::new(),
+                    cmd,
+                ],
             });
             return;
         }
         self.modal = Some(Modal::Confirm {
             title: "Add box to the local Vagrant box store?".into(),
             lines: vec![cmd],
-            action: Pending::BoxAdd { args, label: format!("box add {} {}", d.tag, v.version) },
+            action: Pending::BoxAdd {
+                args,
+                label: format!("box add {} {}", d.tag, v.version),
+            },
         });
     }
 
@@ -841,7 +950,10 @@ impl App {
             }
             ex
         };
-        let runs: Vec<Vec<String>> = exports.iter().map(|e| actions::export_args(e, &dest)).collect();
+        let runs: Vec<Vec<String>> = exports
+            .iter()
+            .map(|e| actions::export_args(e, &dest))
+            .collect();
         let shown: Vec<String> = runs
             .iter()
             .map(|a| actions::shell_join("vagrant-registry-export", a))
@@ -866,7 +978,10 @@ impl App {
                     String::new(),
                 ];
                 lines.extend(shown);
-                self.modal = Some(Modal::Message { title: "Export commands".into(), lines });
+                self.modal = Some(Modal::Message {
+                    title: "Export commands".into(),
+                    lines,
+                });
             }
         }
     }
@@ -888,7 +1003,7 @@ impl App {
             Pending::WriteVagrantfile { path, content } => {
                 let res = path
                     .parent()
-                    .map(|d| std::fs::create_dir_all(d))
+                    .map(std::fs::create_dir_all)
                     .unwrap_or(Ok(()))
                     .and_then(|_| std::fs::write(&path, content));
                 match res {
@@ -903,13 +1018,16 @@ impl App {
                 for args in runs {
                     let label = format!("export {}", args.get(2).cloned().unwrap_or_default());
                     let id = self.push_job(label, None);
-                    self.log.push(actions::shell_join(&program.display().to_string(), &args));
+                    self.log
+                        .push(actions::shell_join(&program.display().to_string(), &args));
                     jobs::spawn_command(self.tx.clone(), id, program.clone(), args, None);
                 }
                 self.status = "export started".into();
             }
             Pending::BoxAdd { args, label } => {
-                let Some(program) = self.vagrant_bin.clone() else { return };
+                let Some(program) = self.vagrant_bin.clone() else {
+                    return;
+                };
                 let id = self.push_job(label, None);
                 jobs::spawn_command(self.tx.clone(), id, program, args, None);
                 self.status = "vagrant box add started".into();
@@ -918,7 +1036,10 @@ impl App {
     }
 
     pub fn running_jobs(&self) -> usize {
-        self.jobs.iter().filter(|j| j.state == JobState::Running).count()
+        self.jobs
+            .iter()
+            .filter(|j| j.state == JobState::Running)
+            .count()
     }
 }
 
@@ -979,10 +1100,20 @@ mod tests {
 
     fn app() -> App {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut a = App::new(Client::new().unwrap(), tx, String::new(), PathBuf::from("dl"));
+        let mut a = App::new(
+            Client::new().unwrap(),
+            tx,
+            String::new(),
+            PathBuf::from("dl"),
+        );
         a.rows = vec![
             row("bento/ubuntu", 100, "9.1", &[("virtualbox", "amd64")]),
-            row("generic/debian", 300, "10.0", &[("libvirt", "amd64"), ("virtualbox", "arm64")]),
+            row(
+                "generic/debian",
+                300,
+                "10.0",
+                &[("libvirt", "amd64"), ("virtualbox", "arm64")],
+            ),
             row("bento/alma", 200, "2.0", &[("vmware_desktop", "arm64")]),
         ];
         a.rebuild_view();
@@ -996,15 +1127,24 @@ mod tests {
     #[test]
     fn sorts_and_filters() {
         let mut a = app();
-        assert_eq!(tags(&a), vec!["generic/debian", "bento/alma", "bento/ubuntu"]);
+        assert_eq!(
+            tags(&a),
+            vec!["generic/debian", "bento/alma", "bento/ubuntu"]
+        );
         a.sort = SortCol::Name;
         a.descending = false;
         a.rebuild_view();
-        assert_eq!(tags(&a), vec!["bento/alma", "bento/ubuntu", "generic/debian"]);
+        assert_eq!(
+            tags(&a),
+            vec!["bento/alma", "bento/ubuntu", "generic/debian"]
+        );
         a.sort = SortCol::Version;
         a.descending = true;
         a.rebuild_view();
-        assert_eq!(tags(&a), vec!["generic/debian", "bento/ubuntu", "bento/alma"]);
+        assert_eq!(
+            tags(&a),
+            vec!["generic/debian", "bento/ubuntu", "bento/alma"]
+        );
         a.filter = "BENTO".into();
         a.rebuild_view();
         assert_eq!(tags(&a), vec!["bento/ubuntu", "bento/alma"]);

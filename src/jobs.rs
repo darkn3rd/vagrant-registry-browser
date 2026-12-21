@@ -21,7 +21,7 @@ pub enum Msg {
     },
     Detail {
         tag: String,
-        result: Result<BoxSummary>,
+        result: Result<Box<BoxSummary>>,
     },
     Progress {
         job: usize,
@@ -38,17 +38,31 @@ pub enum Msg {
     },
 }
 
-pub fn spawn_search(client: Client, tx: Sender<Msg>, params: SearchParams, generation: u64, append: bool) {
+pub fn spawn_search(
+    client: Client,
+    tx: Sender<Msg>,
+    params: SearchParams,
+    generation: u64,
+    append: bool,
+) {
     thread::spawn(move || {
         let result = client.search(&params);
-        let _ = tx.send(Msg::Boxes { generation, append, result });
+        let _ = tx.send(Msg::Boxes {
+            generation,
+            append,
+            result,
+        });
     });
 }
 
 pub fn spawn_user(client: Client, tx: Sender<Msg>, user: String, generation: u64) {
     thread::spawn(move || {
         let result = client.user_boxes(&user);
-        let _ = tx.send(Msg::Boxes { generation, append: false, result });
+        let _ = tx.send(Msg::Boxes {
+            generation,
+            append: false,
+            result,
+        });
     });
 }
 
@@ -58,12 +72,22 @@ pub fn spawn_detail(client: Client, tx: Sender<Msg>, tag: String) {
             Some((u, n)) => client.box_detail(u, n),
             None => Err(anyhow::anyhow!("bad box tag {tag}")),
         };
-        let _ = tx.send(Msg::Detail { tag, result });
+        let _ = tx.send(Msg::Detail {
+            tag,
+            result: result.map(Box::new),
+        });
     });
 }
 
 /// Streams `url` to `dest` (via a `.part` file), reporting progress.
-pub fn spawn_download(client: Client, tx: Sender<Msg>, job: usize, url: String, dest: PathBuf, cancel: Arc<AtomicBool>) {
+pub fn spawn_download(
+    client: Client,
+    tx: Sender<Msg>,
+    job: usize,
+    url: String,
+    dest: PathBuf,
+    cancel: Arc<AtomicBool>,
+) {
     thread::spawn(move || {
         let result = download(&client, &tx, job, &url, &dest, &cancel);
         if result.is_err() {
@@ -71,7 +95,13 @@ pub fn spawn_download(client: Client, tx: Sender<Msg>, job: usize, url: String, 
         }
         let _ = tx.send(Msg::Finished {
             job,
-            result: result.map(|n| format!("saved {} ({})", dest.display(), crate::actions::human_bytes(n))),
+            result: result.map(|n| {
+                format!(
+                    "saved {} ({})",
+                    dest.display(),
+                    crate::actions::human_bytes(n)
+                )
+            }),
         });
     });
 }
@@ -82,7 +112,14 @@ fn part_path(dest: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn download(client: &Client, tx: &Sender<Msg>, job: usize, url: &str, dest: &Path, cancel: &AtomicBool) -> Result<u64> {
+fn download(
+    client: &Client,
+    tx: &Sender<Msg>,
+    job: usize,
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -96,7 +133,8 @@ fn download(client: &Client, tx: &Sender<Msg>, job: usize, url: &str, dest: &Pat
     }
     let total = resp.content_length();
     let part = part_path(dest);
-    let mut file = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+    let mut file =
+        std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done: u64 = 0;
     let mut last = Instant::now();
@@ -117,37 +155,63 @@ fn download(client: &Client, tx: &Sender<Msg>, job: usize, url: &str, dest: &Pat
     }
     file.flush()?;
     drop(file);
-    if let Some(t) = total {
-        if t != done {
-            bail!("short download: got {done} of {t} bytes");
-        }
+    if let Some(t) = total
+        && t != done
+    {
+        bail!("short download: got {done} of {t} bytes");
     }
     std::fs::rename(&part, dest).with_context(|| format!("renaming to {}", dest.display()))?;
-    let _ = tx.send(Msg::Progress { job, done, total: Some(done) });
+    let _ = tx.send(Msg::Progress {
+        job,
+        done,
+        total: Some(done),
+    });
     Ok(done)
 }
 
 /// Runs an external program, forwarding its output line by line.
-pub fn spawn_command(tx: Sender<Msg>, job: usize, program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>) {
+pub fn spawn_command(
+    tx: Sender<Msg>,
+    job: usize,
+    program: PathBuf,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+) {
     thread::spawn(move || {
         let result = run_command(&tx, job, &program, &args, cwd.as_deref());
         let _ = tx.send(Msg::Finished { job, result });
     });
 }
 
-fn run_command(tx: &Sender<Msg>, job: usize, program: &Path, args: &[String], cwd: Option<&Path>) -> Result<String> {
+fn run_command(
+    tx: &Sender<Msg>,
+    job: usize,
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+) -> Result<String> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(d) = cwd {
         std::fs::create_dir_all(d)?;
         cmd.current_dir(d);
     }
-    let mut child = cmd.spawn().with_context(|| format!("starting {}", program.display()))?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting {}", program.display()))?;
     let forward = |r: Box<dyn Read + Send>, tx: Sender<Msg>| {
         thread::spawn(move || {
             for line in BufReader::new(r).lines().map_while(Result::ok) {
                 // Progress bars redraw with \r; keep only the latest segment.
-                let line = line.rsplit('\r').next().unwrap_or("").trim_end().to_string();
+                let line = line
+                    .rsplit('\r')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_string();
                 if !line.is_empty() {
                     let _ = tx.send(Msg::Line { job, line });
                 }

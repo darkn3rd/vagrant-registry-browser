@@ -22,7 +22,13 @@ fn machine_name(tag: &str) -> String {
     let n = tag.rsplit('/').next().unwrap_or(tag);
     let s: String = n
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     let s = s.trim_matches('_').to_string();
     if s.is_empty() { "default".into() } else { s }
@@ -37,14 +43,18 @@ fn box_lines(spec: &BoxSpec, var: &str, indent: &str) -> String {
         s += &format!("{indent}{var}.vm.box_architecture = \"{a}\"\n");
     }
     if let Some(p) = &spec.provider {
-        s += &format!("{indent}{var}.vm.provider \"{p}\" do |p|\n{indent}  # p.memory = 2048\n{indent}  # p.cpus = 2\n{indent}end\n");
+        s += &format!(
+            "{indent}{var}.vm.provider \"{p}\" do |p|\n{indent}  # p.memory = 2048\n{indent}  # p.cpus = 2\n{indent}end\n"
+        );
     }
     s
 }
 
 /// Builds a Vagrantfile. One box gives a plain config, several give a multi-machine one.
 pub fn vagrantfile(specs: &[BoxSpec]) -> String {
-    let mut s = String::from("# -*- mode: ruby -*-\n# vi: set ft=ruby :\n\nVagrant.configure(\"2\") do |config|\n");
+    let mut s = String::from(
+        "# -*- mode: ruby -*-\n# vi: set ft=ruby :\n\nVagrant.configure(\"2\") do |config|\n",
+    );
     match specs {
         [] => {}
         [one] => s += &box_lines(one, "config", "  "),
@@ -91,7 +101,11 @@ pub fn export_args(spec: &ExportSpec, dest: &str) -> Vec<String> {
         a.push("--box".into());
         a.push(b.clone());
     }
-    for (flag, val) in [("--version", &spec.version), ("--provider", &spec.provider), ("--arch", &spec.arch)] {
+    for (flag, val) in [
+        ("--version", &spec.version),
+        ("--provider", &spec.provider),
+        ("--arch", &spec.arch),
+    ] {
         if let Some(v) = val.as_deref().filter(|v| *v != "unknown") {
             a.push(flag.into());
             a.push(v.into());
@@ -104,7 +118,9 @@ pub fn export_args(spec: &ExportSpec, dest: &str) -> Vec<String> {
 pub fn group_exports(tags: &[String]) -> Vec<ExportSpec> {
     let mut out: Vec<ExportSpec> = Vec::new();
     for t in tags {
-        let Some((user, name)) = t.split_once('/') else { continue };
+        let Some((user, name)) = t.split_once('/') else {
+            continue;
+        };
         match out.iter_mut().find(|e| e.registry == user) {
             Some(e) => e.boxes.push(name.to_string()),
             None => out.push(ExportSpec {
@@ -140,7 +156,10 @@ pub fn shell_join(program: &str, args: &[String]) -> String {
     let mut s = program.to_string();
     for a in args {
         s.push(' ');
-        if a.is_empty() || a.chars().any(|c| c.is_whitespace() || "\"'$`&|;<>()".contains(c)) {
+        if a.is_empty()
+            || a.chars()
+                .any(|c| c.is_whitespace() || "\"'$`&|;<>()".contains(c))
+        {
             s += &format!("\"{}\"", a.replace('"', "\\\""));
         } else {
             s += a;
@@ -163,7 +182,11 @@ pub fn download_path(root: &Path, tag: &str, version: &str, provider: &str, arch
 /// Looks for an executable on PATH (adds `.exe` on Windows).
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+    let exts: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
     for dir in std::env::split_paths(&path) {
         for ext in exts {
             let cand = dir.join(format!("{name}{ext}"));
@@ -183,14 +206,18 @@ pub fn human_bytes(n: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{n} B") } else { format!("{v:.1} {}", U[i]) }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
 }
 
 pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -233,7 +260,11 @@ mod tests {
 
     #[test]
     fn multi_vagrantfile_unique_names() {
-        let v = vagrantfile(&[spec("bento/ubuntu-26.04"), spec("other/ubuntu-26.04"), spec("x/Debian 12")]);
+        let v = vagrantfile(&[
+            spec("bento/ubuntu-26.04"),
+            spec("other/ubuntu-26.04"),
+            spec("x/Debian 12"),
+        ]);
         assert!(v.contains("config.vm.define \"ubuntu_26_04\" do |m|"));
         assert!(v.contains("config.vm.define \"ubuntu_26_04_2\" do |m|"));
         assert!(v.contains("config.vm.define \"debian_12\" do |m|"));
@@ -264,7 +295,12 @@ mod tests {
 
     #[test]
     fn groups_by_registry() {
-        let g = group_exports(&["bento/a".into(), "gen/b".into(), "bento/c".into(), "bad".into()]);
+        let g = group_exports(&[
+            "bento/a".into(),
+            "gen/b".into(),
+            "bento/c".into(),
+            "bad".into(),
+        ]);
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].registry, "bento");
         assert_eq!(g[0].boxes, vec!["a", "c"]);
