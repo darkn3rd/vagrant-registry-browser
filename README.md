@@ -8,6 +8,29 @@ Terminal UI (ratatui) for browsing the public Vagrant box registry
 cargo run --release -- [QUERY] [--user ORG] [--download-dir DIR] [--export-bin PATH]
 ```
 
+## Install
+
+Prebuilt binaries for Linux (x86_64, arm64), macOS (Intel, Apple Silicon)
+and Windows (x86_64) are on the
+[releases page](https://github.com/darkn3rd/vagrant-registry-browser/releases).
+Each release also has install scripts that pick the right archive and put
+the binary in `~/.cargo/bin`:
+
+```
+# Linux and macOS
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/darkn3rd/vagrant-registry-browser/releases/latest/download/vagrant_registry_browser-installer.sh | sh
+```
+
+```
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/darkn3rd/vagrant-registry-browser/releases/latest/download/vagrant_registry_browser-installer.ps1 | iex"
+```
+
+On macOS, a binary downloaded with a browser is quarantined by Gatekeeper,
+because it is not signed. Clear the flag with
+`xattr -d com.apple.quarantine vagrant_registry_browser`, or use the install
+script, which is not affected.
+
 ## Setup
 
 [mise](https://mise.jdx.dev) installs the dev tools listed in `mise.toml`:
@@ -71,3 +94,22 @@ make test                  # offline tests
 make test-live             # also hits the live registry
 make check                 # fmt-check, lint (clippy) and test
 ```
+
+## Releasing
+
+Releases are built by [dist](https://opensource.axo.dev/cargo-dist/)
+(`mise install` installs it). `.github/workflows/release.yml` builds every
+target on native GitHub runners and publishes a GitHub Release when a version
+tag is pushed:
+
+```
+# bump version in Cargo.toml, commit, then:
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+On pull requests the same workflow only runs `dist plan`. Targets and
+installers are set in `dist-workspace.toml`; after changing them, or after
+updating dist (keep `mise.toml` and `cargo-dist-version` in step), run
+`dist generate` to rewrite the workflow. `dist build` builds the archive for
+this machine into `target/distrib/`.
