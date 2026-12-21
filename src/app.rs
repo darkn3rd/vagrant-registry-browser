@@ -3,6 +3,7 @@
 use crate::actions::{self, BoxSpec, ExportSpec};
 use crate::api::{BoxSummary, Client, Provider, SearchParams, ServerSort, Version};
 use crate::jobs::{self, Msg};
+use crate::pattern::{SearchIntent, glob_match, parse_search};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
 use std::collections::BTreeSet;
@@ -197,11 +198,15 @@ pub struct App {
 
     pub source: Source,
     pub query: String,
+    /// What is sent to the registry search; `query` minus any glob syntax.
+    server_query: String,
     pub provider: Option<&'static str>,
     pub arch: Option<&'static str>,
     pub sort: SortCol,
     pub descending: bool,
     pub filter: String,
+    /// Tag glob from the `/` prompt, such as `bento/ubuntu*26.04*`.
+    pub glob: Option<String>,
     pub rows: Vec<BoxSummary>,
     pub view: Vec<usize>,
     pub table: TableState,
@@ -230,12 +235,14 @@ impl App {
             quit: false,
             screen: Screen::List,
             source: Source::Search,
+            server_query: query.clone(),
             query,
             provider: None,
             arch: None,
             sort: SortCol::Downloads,
             descending: true,
             filter: String::new(),
+            glob: None,
             rows: Vec::new(),
             view: Vec::new(),
             table: TableState::default(),
@@ -260,7 +267,7 @@ impl App {
     pub fn start(&mut self, user: Option<String>) {
         match user {
             Some(u) => self.load_user(u),
-            None => self.run_search(),
+            None => self.search(self.query.clone()),
         }
     }
 
@@ -268,7 +275,7 @@ impl App {
 
     fn search_params(&self) -> SearchParams {
         SearchParams {
-            query: self.query.clone(),
+            query: self.server_query.clone(),
             provider: self.provider.map(str::to_string),
             sort: self.sort.server().unwrap_or(ServerSort::Downloads),
             descending: self.descending,
@@ -277,12 +284,17 @@ impl App {
         }
     }
 
+    fn run_search_for(&mut self, server_query: String) {
+        self.server_query = server_query;
+        self.run_search();
+    }
+
     pub fn run_search(&mut self) {
         self.source = Source::Search;
         self.page = 1;
         self.generation += 1;
         self.loading = true;
-        self.status = format!("searching \"{}\"…", self.query);
+        self.status = format!("searching \"{}\"…", self.server_query);
         jobs::spawn_search(
             self.client.clone(),
             self.tx.clone(),
@@ -357,8 +369,12 @@ impl App {
                             self.table.select(Some(0));
                         }
                         self.rebuild_view();
+                        let matched = match &self.glob {
+                            Some(g) => format!(", {} match {g}", self.view.len()),
+                            None => String::new(),
+                        };
                         self.status = format!(
-                            "{} boxes loaded{}",
+                            "{} boxes loaded{matched}{}",
                             self.rows.len(),
                             if self.has_more { " (n: more)" } else { "" }
                         );
@@ -418,6 +434,7 @@ impl App {
         let mut v: Vec<usize> = (0..self.rows.len())
             .filter(|&i| {
                 let b = &self.rows[i];
+                let glob_ok = self.glob.as_deref().is_none_or(|g| glob_match(g, &b.tag));
                 let text_ok = f.is_empty()
                     || b.tag.to_lowercase().contains(&f)
                     || b.short_desc().to_lowercase().contains(&f);
@@ -427,7 +444,7 @@ impl App {
                 let arch_ok = self
                     .arch
                     .is_none_or(|a| b.arch_names().iter().any(|n| n == a));
-                text_ok && prov_ok && arch_ok
+                glob_ok && text_ok && prov_ok && arch_ok
             })
             .collect();
         let rows = &self.rows;
@@ -543,27 +560,37 @@ impl App {
     fn submit_prompt(&mut self, p: Prompt) {
         let input = p.input.trim().to_string();
         match p.kind {
-            PromptKind::Search => {
-                // `user/name` jumps straight to a box page.
-                if let Some((u, n)) = crate::api::split_tag(&input).filter(|_| !input.contains(' '))
-                {
-                    let tag = format!("{u}/{n}");
-                    self.query = input;
-                    self.open_detail(tag);
-                } else {
-                    self.query = input;
-                    self.run_search();
-                }
-            }
+            PromptKind::Search => self.search(input),
             PromptKind::Filter => {}
             PromptKind::User => {
                 if !input.is_empty() {
+                    self.glob = None;
                     self.load_user(input);
                 }
             }
             PromptKind::InitDir => self.prepare_vagrantfile(PathBuf::from(input)),
             PromptKind::DownloadPath => self.start_download(PathBuf::from(input)),
             PromptKind::ExportDir => self.prepare_export(input),
+        }
+    }
+
+    /// Runs what was typed at the `/` prompt; see `pattern` for the syntax.
+    fn search(&mut self, input: String) {
+        self.query = input.clone();
+        match parse_search(&input) {
+            SearchIntent::Jump(tag) => self.open_detail(tag),
+            SearchIntent::Group { user, glob } => {
+                self.glob = glob;
+                self.load_user(user);
+            }
+            SearchIntent::Glob { query, glob } => {
+                self.glob = Some(glob);
+                self.run_search_for(query);
+            }
+            SearchIntent::Text(q) => {
+                self.glob = None;
+                self.run_search_for(q);
+            }
         }
     }
 
@@ -616,6 +643,7 @@ impl App {
             }
             KeyCode::Char('U') => {
                 if let Some(u) = self.current_row().map(|b| b.username.clone()) {
+                    self.glob = None;
                     self.load_user(u);
                 }
             }
@@ -1155,6 +1183,29 @@ mod tests {
         a.provider = Some("virtualbox");
         a.rebuild_view();
         assert_eq!(tags(&a), vec!["generic/debian"]);
+    }
+
+    #[test]
+    fn glob_narrows_rows() {
+        let mut a = app();
+        a.glob = Some("bento/*".into());
+        a.rebuild_view();
+        assert_eq!(tags(&a), vec!["bento/alma", "bento/ubuntu"]);
+        a.glob = Some("*/deb*".into());
+        a.rebuild_view();
+        assert_eq!(tags(&a), vec!["generic/debian"]);
+    }
+
+    #[test]
+    fn search_prompt_sets_glob() {
+        let mut a = app();
+        a.search("bento/ubuntu*26.04*".into());
+        assert_eq!(a.source, Source::User("bento".into()));
+        assert_eq!(a.glob.as_deref(), Some("bento/ubuntu*26.04*"));
+        a.search("ubuntu".into());
+        assert_eq!(a.source, Source::Search);
+        assert_eq!(a.glob, None);
+        assert_eq!(a.server_query, "ubuntu");
     }
 
     #[test]
