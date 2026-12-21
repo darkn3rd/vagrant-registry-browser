@@ -13,9 +13,13 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Terminal browser for the public Vagrant box registry.
+/// Terminal UI for browsing the public Vagrant box registry.
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(
+    name = "vrb",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (Vagrant Registry Browser)"),
+    about = "vrb (Vagrant Registry Browser): terminal UI for browsing the public Vagrant box registry"
+)]
 struct Cli {
     /// Initial search query.
     #[arg(default_value = "")]
