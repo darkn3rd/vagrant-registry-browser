@@ -49,13 +49,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             .border_style(Style::new().fg(ACCENT));
         let inner = block.inner(area);
         f.render_widget(block, area);
-        // Show the tail when the input is wider than the box.
+        // Scroll horizontally so the cursor stays in the box.
         let w = inner.width.saturating_sub(1) as usize;
         let chars: Vec<char> = p.input.chars().collect();
-        let start = chars.len().saturating_sub(w);
-        let shown: String = chars[start..].iter().collect();
-        f.render_widget(Paragraph::new(shown.clone()), inner);
-        f.set_cursor_position((inner.x + shown.chars().count() as u16, inner.y));
+        let start = p.cursor.saturating_sub(w);
+        let shown: String = chars[start..].iter().take(w + 1).collect();
+        f.render_widget(Paragraph::new(shown), inner);
+        f.set_cursor_position((inner.x + (p.cursor - start) as u16, inner.y));
     }
 }
 
@@ -576,6 +576,16 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("C", "cancel running downloads"),
     ("Esc", "back to the list"),
+    ("", ""),
+    ("Prompts", ""),
+    (
+        "← → Home End",
+        "move the cursor; Backspace / Del edit at it",
+    ),
+    (
+        "Ctrl-U / K / W",
+        "delete to start / to end / the word before",
+    ),
     ("", ""),
     ("Anywhere", ""),
     ("l", "show the log of commands and job output"),

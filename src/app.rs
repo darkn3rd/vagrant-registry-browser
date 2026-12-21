@@ -108,6 +108,85 @@ impl PromptKind {
 pub struct Prompt {
     pub kind: PromptKind,
     pub input: String,
+    /// Cursor position, in characters from the start of `input`.
+    pub cursor: usize,
+}
+
+impl Prompt {
+    fn new(kind: PromptKind, input: String) -> Self {
+        let cursor = input.chars().count();
+        Prompt {
+            kind,
+            input,
+            cursor,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.input.chars().count()
+    }
+
+    /// Byte offset of character `i`.
+    fn byte(&self, i: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(i)
+            .map_or(self.input.len(), |(b, _)| b)
+    }
+
+    fn insert(&mut self, c: char) {
+        let b = self.byte(self.cursor);
+        self.input.insert(b, c);
+        self.cursor += 1;
+    }
+
+    /// Removes the characters in `from..to`.
+    fn delete(&mut self, from: usize, to: usize) {
+        let (a, b) = (self.byte(from), self.byte(to));
+        self.input.replace_range(a..b, "");
+        self.cursor = from;
+    }
+
+    /// Start of the word before the cursor, as Ctrl-W sees it.
+    fn word_start(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.cursor;
+        while i > 0 && chars[i - 1] == ' ' {
+            i -= 1;
+        }
+        while i > 0 && chars[i - 1] != ' ' {
+            i -= 1;
+        }
+        i
+    }
+
+    /// Line editing: arrows, Home/End, Backspace/Delete and the usual
+    /// readline keys (Ctrl-A/E/B/F/U/K/W). Returns false for keys it ignores.
+    fn edit(&mut self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.len(),
+            KeyCode::Backspace if self.cursor > 0 => self.delete(self.cursor - 1, self.cursor),
+            KeyCode::Delete if self.cursor < self.len() => {
+                self.delete(self.cursor, self.cursor + 1)
+            }
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.len(),
+            KeyCode::Char('b') if ctrl => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Char('f') if ctrl => self.cursor = (self.cursor + 1).min(self.len()),
+            KeyCode::Char('u') if ctrl => self.delete(0, self.cursor),
+            KeyCode::Char('k') if ctrl => self.delete(self.cursor, self.len()),
+            KeyCode::Char('w') if ctrl => self.delete(self.word_start(), self.cursor),
+            KeyCode::Char(_) if ctrl => return false,
+            KeyCode::Char(c) => self.insert(c),
+            KeyCode::Backspace | KeyCode::Delete => {}
+            _ => return false,
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -523,7 +602,7 @@ impl App {
     }
 
     fn open_prompt(&mut self, kind: PromptKind, input: String) {
-        self.prompt = Some(Prompt { kind, input });
+        self.prompt = Some(Prompt::new(kind, input));
     }
 
     fn prompt_key(&mut self, k: KeyEvent) {
@@ -542,12 +621,9 @@ impl App {
                 let p = self.prompt.take().unwrap();
                 self.submit_prompt(p);
             }
-            KeyCode::Backspace => {
-                p.input.pop();
+            _ => {
+                p.edit(k);
             }
-            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => p.input.clear(),
-            KeyCode::Char(c) => p.input.push(c),
-            _ => {}
         }
         if let Some(p) = &self.prompt
             && p.kind == PromptKind::Filter
@@ -1206,6 +1282,73 @@ mod tests {
         assert_eq!(a.source, Source::Search);
         assert_eq!(a.glob, None);
         assert_eq!(a.server_query, "ubuntu");
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::from(code)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn prompt_edits_at_cursor() {
+        let mut p = Prompt::new(PromptKind::Search, "^bento/ubuntu-26.04".into());
+        assert_eq!(p.cursor, 19);
+        for _ in 0..3 {
+            p.edit(key(KeyCode::Left));
+        }
+        p.edit(key(KeyCode::Backspace));
+        p.edit(key(KeyCode::Char('4')));
+        assert_eq!(p.input, "^bento/ubuntu-24.04");
+        assert_eq!(p.cursor, 16);
+
+        p.edit(key(KeyCode::Home));
+        p.edit(key(KeyCode::Delete));
+        assert_eq!(p.input, "bento/ubuntu-24.04");
+        p.edit(key(KeyCode::Left));
+        p.edit(key(KeyCode::Backspace));
+        assert_eq!(p.input, "bento/ubuntu-24.04");
+        p.edit(key(KeyCode::End));
+        p.edit(key(KeyCode::Right));
+        p.edit(key(KeyCode::Delete));
+        assert_eq!(p.cursor, 18);
+
+        p.edit(ctrl('a'));
+        for _ in 0..6 {
+            p.edit(key(KeyCode::Right));
+        }
+        p.edit(ctrl('k'));
+        assert_eq!(p.input, "bento/");
+        p.edit(ctrl('u'));
+        assert_eq!((p.input.as_str(), p.cursor), ("", 0));
+    }
+
+    #[test]
+    fn prompt_word_delete_and_unicode() {
+        let mut p = Prompt::new(PromptKind::Search, "ubuntu 26.04  ".into());
+        p.edit(ctrl('w'));
+        assert_eq!(p.input, "ubuntu ");
+        let mut p = Prompt::new(PromptKind::Filter, "café".into());
+        p.edit(key(KeyCode::Left));
+        p.edit(key(KeyCode::Backspace));
+        p.edit(key(KeyCode::Char('ﬀ')));
+        assert_eq!(p.input, "caﬀé");
+        assert!(!p.edit(ctrl('x')));
+    }
+
+    #[test]
+    fn filter_follows_cursor_edits() {
+        let mut a = app();
+        a.on_key(key(KeyCode::Char('f')));
+        for c in "bento".chars() {
+            a.on_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(a.view.len(), 2);
+        a.on_key(key(KeyCode::Home));
+        a.on_key(key(KeyCode::Delete));
+        assert_eq!(a.filter, "ento");
     }
 
     #[test]
