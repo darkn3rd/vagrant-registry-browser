@@ -1,6 +1,7 @@
 //! Rendering. Reads `App`, never changes anything but widget scroll state.
 
 use crate::actions::{human_bytes, short_date, thousands};
+use crate::api::whole_secs;
 use crate::app::{App, Detail, Focus, JobState, Modal, Screen, SortCol, Source};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -82,6 +83,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.loading {
         spans.push(Span::styled("  ⟳ loading", Style::new().fg(MARK)));
+    }
+    if let Some(left) = app.client.pause_left() {
+        spans.push(Span::styled(
+            format!("  ⏸ rate limited, {} s", whole_secs(left)),
+            Style::new().fg(Color::Red),
+        ));
     }
     f.render_widget(Line::from(spans), area);
 }
@@ -564,7 +571,7 @@ const HELP: &[(&str, &str)] = &[
     ("i", "write a Vagrantfile for marked boxes (multi-machine)"),
     ("x", "export marked boxes with vagrant-registry-export"),
     ("o", "open the box page in a web browser"),
-    ("R", "reload"),
+    ("R", "reload from the registry, not from memory"),
     ("", ""),
     ("Box page", ""),
     ("Tab", "switch between versions and providers"),
@@ -574,6 +581,7 @@ const HELP: &[(&str, &str)] = &[
         "i / x",
         "Vagrantfile / export for the selected version/provider",
     ),
+    ("R", "reload the page from the registry"),
     ("C", "cancel running downloads"),
     ("Esc", "back to the list"),
     ("", ""),
@@ -737,6 +745,26 @@ mod tests {
         assert!(s.contains("vagrant init bento/ubuntu-26.04"));
     }
 
+    #[test]
+    fn title_bar_counts_down_a_rate_limit() {
+        use crate::api::fake;
+        let (base, _rx) = fake::serve(vec![(429, fake::RATE_LIMITED.into())]);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(
+            Client::with_base(base),
+            tx,
+            String::new(),
+            PathBuf::from("dl"),
+        );
+        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(!screen_text(&term).contains("rate limited"));
+        app.client.user_boxes("bento").unwrap_err();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen_text(&term);
+        assert!(s.contains("rate limited, 7 s"), "{s}");
+    }
+
     /// Renders the real bento/ubuntu-26.04 page: `cargo test live_detail -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -749,6 +777,7 @@ mod tests {
             tag: "bento/ubuntu-26.04".into(),
             data: Some(client.box_detail("bento", "ubuntu-26.04").unwrap()),
             error: None,
+            reloading: false,
             versions: ratatui::widgets::ListState::default().with_selected(Some(0)),
             providers: ratatui::widgets::TableState::default().with_selected(Some(3)),
             focus: Focus::Providers,

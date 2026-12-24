@@ -4,15 +4,16 @@ use crate::actions::{self, BoxSpec, ExportSpec};
 use crate::api::{
     BoxSummary, Client, MAX_SEARCH_LIMIT, Provider, SearchParams, ServerSort, Version,
 };
-use crate::jobs::{self, Load, Msg};
+use crate::jobs::{self, Load, Msg, Ticket};
 use crate::pattern::{SearchIntent, glob_match, parse_search};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 pub const PROVIDERS: &[&str] = &[
     "virtualbox",
@@ -27,6 +28,9 @@ pub const PROVIDERS: &[&str] = &[
 pub const ARCHS: &[&str] = &["amd64", "arm64", "i386"];
 /// `limit` of a new search; each load of more boxes doubles it.
 const FIRST_LIMIT: u32 = 30;
+/// Wait after `s`, `r` or `p` before searching again, so pressing them several
+/// times sends one request.
+const KEY_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortCol {
@@ -243,6 +247,8 @@ pub struct Detail {
     pub tag: String,
     pub data: Option<BoxSummary>,
     pub error: Option<String>,
+    /// `R` was pressed while the page was shown.
+    pub reloading: bool,
     pub versions: ListState,
     pub providers: TableState,
     pub focus: Focus,
@@ -272,6 +278,23 @@ impl Detail {
     }
 }
 
+/// How the rows in the list were loaded.
+#[derive(Clone)]
+struct Loaded {
+    source: Source,
+    query: String,
+    server_query: String,
+    glob: Option<String>,
+    /// The search that gave the rows; none for a user listing.
+    search: Option<SearchParams>,
+    provider: Option<&'static str>,
+    /// The search returned every match, not just the first ones.
+    complete: bool,
+    limit: u32,
+    has_more: bool,
+    note: &'static str,
+}
+
 pub struct App {
     pub client: Client,
     pub tx: Sender<Msg>,
@@ -279,7 +302,10 @@ pub struct App {
     pub screen: Screen,
 
     pub source: Source,
+    /// The search shown in the header.
     pub query: String,
+    /// What was last typed at the `/` prompt, even if it failed.
+    typed: String,
     /// What is sent to the registry search; `query` minus any glob syntax.
     server_query: String,
     pub provider: Option<&'static str>,
@@ -297,7 +323,9 @@ pub struct App {
     limit: u32,
     pub has_more: bool,
     pub loading: bool,
-    generation: u64,
+    /// Number of the newest load; answers to older ones are dropped.
+    generation: Arc<AtomicU64>,
+    loaded: Option<Loaded>,
 
     pub detail: Option<Detail>,
     pub prompt: Option<Prompt>,
@@ -319,6 +347,7 @@ impl App {
             screen: Screen::List,
             source: Source::Search,
             server_query: query.clone(),
+            typed: query.clone(),
             query,
             provider: None,
             arch: None,
@@ -333,7 +362,8 @@ impl App {
             limit: FIRST_LIMIT,
             has_more: false,
             loading: false,
-            generation: 0,
+            generation: Arc::default(),
+            loaded: None,
             detail: None,
             prompt: None,
             modal: None,
@@ -349,7 +379,7 @@ impl App {
     /// Kicks off the first fetch.
     pub fn start(&mut self, user: Option<String>) {
         match user {
-            Some(u) => self.load_user(u),
+            Some(u) => self.load_user(u, false),
             None => self.search(self.query.clone()),
         }
     }
@@ -366,25 +396,49 @@ impl App {
         }
     }
 
-    fn run_search_for(&mut self, server_query: String) {
-        self.server_query = server_query;
-        self.run_search();
+    /// Starts a new load, which makes the answer of any running one stale.
+    fn new_ticket(&mut self) -> Ticket {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        Ticket {
+            generation,
+            latest: self.generation.clone(),
+        }
     }
 
-    pub fn run_search(&mut self) {
+    fn run_search(&mut self, client: Client, delay: Duration) {
         self.source = Source::Search;
         self.limit = FIRST_LIMIT;
         self.has_more = false;
-        self.generation += 1;
         self.loading = true;
         self.status = format!("searching \"{}\"…", self.server_query);
+        let ticket = self.new_ticket();
         jobs::spawn_search(
-            self.client.clone(),
+            client,
             self.tx.clone(),
             self.search_params(FIRST_LIMIT),
-            self.generation,
+            ticket,
             false,
+            delay,
         );
+    }
+
+    /// True when the rows hold every box that a search for `query` and the current
+    /// provider can find, and are recent enough to reuse.
+    fn rows_cover(&self, query: &str) -> bool {
+        let Some(l) = &self.loaded else { return false };
+        let Some(search) = &l.search else {
+            return false;
+        };
+        // Extra words only narrow a search, so its rows also answer the longer one.
+        let words: Vec<&str> = query.split_whitespace().collect();
+        !self.loading
+            && self.source == Source::Search
+            && l.complete
+            && l.server_query
+                .split_whitespace()
+                .all(|w| words.contains(&w))
+            && (l.provider.is_none() || l.provider == self.provider)
+            && self.client.has_search(search)
     }
 
     /// Repeats the search with a larger `limit`, since the API cannot page.
@@ -399,18 +453,32 @@ impl App {
             self.client.clone(),
             self.tx.clone(),
             self.search_params(limit),
-            self.generation,
+            Ticket {
+                generation: self.generation.load(Ordering::SeqCst),
+                latest: self.generation.clone(),
+            },
             true,
+            Duration::ZERO,
         );
     }
 
-    pub fn load_user(&mut self, user: String) {
-        self.generation += 1;
+    /// Lists a user's boxes. `fresh` asks the registry even for a cached list.
+    pub fn load_user(&mut self, user: String, fresh: bool) {
         self.loading = true;
         self.has_more = false;
         self.status = format!("loading boxes of {user}…");
         self.source = Source::User(user.clone());
-        jobs::spawn_user(self.client.clone(), self.tx.clone(), user, self.generation);
+        let ticket = self.new_ticket();
+        let client = self.client_for(fresh);
+        jobs::spawn_user(client, self.tx.clone(), user, ticket);
+    }
+
+    fn client_for(&self, fresh: bool) -> Client {
+        if fresh {
+            self.client.fresh()
+        } else {
+            self.client.clone()
+        }
     }
 
     fn open_detail(&mut self, tag: String) {
@@ -418,6 +486,7 @@ impl App {
             tag: tag.clone(),
             data: None,
             error: None,
+            reloading: false,
             versions: ListState::default().with_selected(Some(0)),
             providers: TableState::default().with_selected(Some(0)),
             focus: Focus::Versions,
@@ -436,7 +505,7 @@ impl App {
                 kind,
                 result,
             } => {
-                if generation != self.generation {
+                if generation != self.generation.load(Ordering::SeqCst) {
                     return;
                 }
                 self.loading = false;
@@ -454,15 +523,15 @@ impl App {
                             self.table.select(Some(0));
                         }
                         self.rebuild_view();
-                        let matched = match &self.glob {
-                            Some(g) => format!(", {} match {g}", self.view.len()),
-                            None => String::new(),
-                        };
                         let mut note = "";
+                        let mut search = None;
+                        let mut complete = true;
                         self.has_more = false;
                         match kind {
                             Load::Search { limit } | Load::More { limit } => {
                                 self.limit = limit;
+                                search = Some(self.search_params(limit));
+                                complete = n < limit;
                                 let grew =
                                     matches!(kind, Load::Search { .. }) || self.rows.len() > before;
                                 if n >= limit && limit >= MAX_SEARCH_LIMIT {
@@ -477,20 +546,43 @@ impl App {
                                 note = " by search (full list too large, some may be missing)";
                             }
                         }
-                        self.status = format!("{} boxes loaded{matched}{note}", self.rows.len());
+                        self.loaded = Some(Loaded {
+                            source: self.source.clone(),
+                            query: self.query.clone(),
+                            server_query: self.server_query.clone(),
+                            glob: self.glob.clone(),
+                            search,
+                            provider: self.provider,
+                            complete,
+                            limit: self.limit,
+                            has_more: self.has_more,
+                            note,
+                        });
+                        self.show_loaded();
                     }
-                    Err(e) => self.error(format!("{e:#}")),
+                    Err(e) => {
+                        self.restore_loaded();
+                        self.error(format!("{e:#}"));
+                    }
                 }
             }
             Msg::LoadStatus { generation, text } => {
-                if generation == self.generation {
+                if generation == self.generation.load(Ordering::SeqCst) {
                     self.status = text;
                 }
             }
             Msg::Detail { tag, result } => {
                 if let Some(d) = self.detail.as_mut().filter(|d| d.tag == tag) {
+                    let reloading = std::mem::take(&mut d.reloading);
                     match result {
-                        Ok(b) => d.data = Some(*b),
+                        Ok(b) => {
+                            d.data = Some(*b);
+                            if reloading {
+                                self.status = format!("reloaded {tag}");
+                            }
+                        }
+                        // Keep showing the page that could not be reloaded.
+                        Err(e) if d.data.is_some() => self.error(format!("{e:#}")),
                         Err(e) => d.error = Some(format!("{e:#}")),
                     }
                 }
@@ -523,6 +615,31 @@ impl App {
                 }
             }
         }
+    }
+
+    fn show_loaded(&mut self) {
+        let matched = match &self.glob {
+            Some(g) => format!(", {} match {g}", self.view.len()),
+            None => String::new(),
+        };
+        let note = self.loaded.as_ref().map_or("", |l| l.note);
+        self.status = format!("{} boxes loaded{matched}{note}", self.rows.len());
+    }
+
+    /// After a failed load, goes back to describing the rows still in the list.
+    fn restore_loaded(&mut self) {
+        let Some(l) = self.loaded.clone() else { return };
+        self.source = l.source;
+        self.query = l.query;
+        self.server_query = l.server_query;
+        self.glob = l.glob;
+        self.limit = l.limit;
+        self.has_more = l.has_more;
+        // Rows searched for one provider cannot show another.
+        if l.search.is_some() && l.provider.is_some() {
+            self.provider = l.provider;
+        }
+        self.rebuild_view();
     }
 
     fn error(&mut self, e: String) {
@@ -667,7 +784,7 @@ impl App {
             PromptKind::User => {
                 if !input.is_empty() {
                     self.glob = None;
-                    self.load_user(input);
+                    self.load_user(input, false);
                 }
             }
             PromptKind::InitDir => self.prepare_vagrantfile(PathBuf::from(input)),
@@ -678,20 +795,35 @@ impl App {
 
     /// Runs what was typed at the `/` prompt; see `pattern` for the syntax.
     fn search(&mut self, input: String) {
-        self.query = input.clone();
+        self.typed = input.clone();
         match parse_search(&input) {
             SearchIntent::Jump(tag) => self.open_detail(tag),
             SearchIntent::Group { user, glob } => {
+                self.query = input;
                 self.glob = glob;
-                self.load_user(user);
+                self.load_user(user, false);
             }
             SearchIntent::Glob { query, glob } => {
+                let reuse = self.rows_cover(&query);
+                self.query = input;
                 self.glob = Some(glob);
-                self.run_search_for(query);
+                if reuse {
+                    self.rebuild_view();
+                    if let Some(l) = self.loaded.as_mut() {
+                        l.query = self.query.clone();
+                        l.glob = self.glob.clone();
+                    }
+                    self.show_loaded();
+                } else {
+                    self.server_query = query;
+                    self.run_search(self.client.clone(), Duration::ZERO);
+                }
             }
             SearchIntent::Text(q) => {
+                self.query = input;
                 self.glob = None;
-                self.run_search_for(q);
+                self.server_query = q;
+                self.run_search(self.client.clone(), Duration::ZERO);
             }
         }
     }
@@ -734,7 +866,7 @@ impl App {
             KeyCode::PageUp => self.move_list(-15),
             KeyCode::Home | KeyCode::Char('g') => self.move_list(i64::MIN / 2),
             KeyCode::End | KeyCode::Char('G') => self.move_list(i64::MAX / 2),
-            KeyCode::Char('/') => self.open_prompt(PromptKind::Search, self.query.clone()),
+            KeyCode::Char('/') => self.open_prompt(PromptKind::Search, self.typed.clone()),
             KeyCode::Char('f') => self.open_prompt(PromptKind::Filter, self.filter.clone()),
             KeyCode::Char('u') => {
                 let seed = self
@@ -746,13 +878,13 @@ impl App {
             KeyCode::Char('U') => {
                 if let Some(u) = self.current_row().map(|b| b.username.clone()) {
                     self.glob = None;
-                    self.load_user(u);
+                    self.load_user(u, false);
                 }
             }
             KeyCode::Char('n') => self.load_more(),
             KeyCode::Char('R') => match self.source.clone() {
-                Source::Search => self.run_search(),
-                Source::User(u) => self.load_user(u),
+                Source::Search => self.run_search(self.client.fresh(), Duration::ZERO),
+                Source::User(u) => self.load_user(u, true),
             },
             KeyCode::Char('s') => {
                 let i = SortCol::ALL
@@ -769,11 +901,7 @@ impl App {
             }
             KeyCode::Char('p') => {
                 self.provider = cycle(PROVIDERS, self.provider);
-                if self.source == Source::Search {
-                    self.run_search();
-                } else {
-                    self.rebuild_view();
-                }
+                self.refine(true);
             }
             KeyCode::Char('a') => {
                 self.arch = cycle(ARCHS, self.arch);
@@ -818,10 +946,16 @@ impl App {
         }
     }
 
-    /// Changing to a server-side sort re-queries so the order covers the whole registry.
+    /// Searches again after a server-side sort, so the order covers the whole registry.
     fn resort(&mut self) {
-        if self.source == Source::Search && self.sort.server().is_some() {
-            self.run_search();
+        self.refine(self.sort.server().is_some());
+    }
+
+    /// Applies a new sort or provider: with a new search when `server_side` and the
+    /// rows are only part of the results, otherwise on the loaded rows.
+    fn refine(&mut self, server_side: bool) {
+        if server_side && self.source == Source::Search && !self.rows_cover(&self.server_query) {
+            self.run_search(self.client.clone(), KEY_DELAY);
         } else {
             self.rebuild_view();
         }
@@ -882,8 +1016,11 @@ impl App {
                 }
             }
             KeyCode::Char('R') => {
-                let t = d.tag.clone();
-                self.open_detail(t);
+                d.error = None;
+                d.reloading = true;
+                let tag = d.tag.clone();
+                self.status = format!("reloading {tag}…");
+                jobs::spawn_detail(self.client.fresh(), self.tx.clone(), tag);
             }
             KeyCode::Char('d') => self.ask_download(),
             KeyCode::Char('b') => self.ask_box_add(),
@@ -892,7 +1029,7 @@ impl App {
             KeyCode::Char('U') => {
                 if let Some(u) = d.tag.split('/').next().map(str::to_string) {
                     self.screen = Screen::List;
-                    self.load_user(u);
+                    self.load_user(u, false);
                 }
             }
             KeyCode::Char('C') => self.cancel_jobs(),
@@ -1524,6 +1661,159 @@ mod tests {
         finish_load(&mut a, &rx);
         assert_eq!(a.status, "2 boxes loaded");
         assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    fn press(a: &mut App, keys: &str) {
+        for c in keys.chars() {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn group_globs_reuse_the_group_list() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![
+            (200, fake::boxes(&["bento/ubuntu", "bento/alma"])),
+            (
+                200,
+                fake::boxes(&["bento/ubuntu", "bento/alma", "bento/arch"]),
+            ),
+        ]);
+        for (typed, rows) in [("bento/", 2), ("bento/ubuntu*", 1), ("^bento", 2)] {
+            a.search(typed.into());
+            finish_load(&mut a, &rx);
+            assert_eq!(a.view.len(), rows, "{typed}");
+        }
+        assert_eq!(requests.try_iter().count(), 1);
+        press(&mut a, "R");
+        finish_load(&mut a, &rx);
+        assert_eq!(a.view.len(), 3);
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn complete_results_narrow_and_sort_without_requests() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![
+            (200, fake::boxes(&["a/void-1", "b/void-2", "c/avoid"])),
+            (200, fake::boxes(&["a/other"])),
+        ]);
+        a.search("void*".into());
+        finish_load(&mut a, &rx);
+        assert_eq!(tags(&a), vec!["a/void-1", "b/void-2"]);
+        press(&mut a, "ssrp");
+        assert!(!a.loading);
+        press(&mut a, &"p".repeat(PROVIDERS.len()));
+        assert_eq!((a.provider, a.loading), (None, false));
+        a.search("void*2*".into());
+        // This sends "void 2", which only narrows "void".
+        assert!(!a.loading);
+        assert_eq!(tags(&a), vec!["b/void-2"]);
+        assert_eq!(a.query, "void*2*");
+        assert_eq!(a.status, "3 boxes loaded, 1 match */void*2*");
+        assert_eq!(requests.try_iter().count(), 1);
+        // A search that is not narrower needs a request.
+        a.search("oth*".into());
+        assert!(a.loading);
+        finish_load(&mut a, &rx);
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn partial_results_need_a_request_to_narrow() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![numbered(30), (200, fake::boxes(&["z/u-26"]))]);
+        a.search("u*".into());
+        finish_load(&mut a, &rx);
+        a.search("u*26".into());
+        assert!(a.loading);
+        finish_load(&mut a, &rx);
+        assert_eq!(tags(&a), vec!["z/u-26"]);
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn results_for_one_provider_do_not_cover_another() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![
+            numbered(30),
+            (200, fake::boxes(&["a/x"])),
+            (200, fake::boxes(&["a/y"])),
+        ]);
+        a.start(None);
+        finish_load(&mut a, &rx);
+        for _ in 0..2 {
+            press(&mut a, "p");
+            assert!(a.loading);
+            finish_load(&mut a, &rx);
+        }
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert!(sent[1].contains("provider=virtualbox"), "{sent:?}");
+        assert!(sent[2].contains("provider=libvirt"), "{sent:?}");
+    }
+
+    #[test]
+    fn quick_key_presses_send_one_request() {
+        let (mut a, rx, requests) = fake_app(vec![numbered(30), numbered(30)]);
+        a.start(None);
+        finish_load(&mut a, &rx);
+        press(&mut a, "ssr");
+        finish_load(&mut a, &rx);
+        std::thread::sleep(KEY_DELAY * 2);
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[1].contains("sort=created&order=asc"), "{sent:?}");
+        // Going back to the first order is answered from the cache.
+        press(&mut a, "sss");
+        finish_load(&mut a, &rx);
+        std::thread::sleep(KEY_DELAY * 2);
+        assert_eq!(a.sort, SortCol::Downloads);
+        assert_eq!(requests.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn rate_limit_keeps_the_list() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![numbered(30), (429, fake::RATE_LIMITED.into())]);
+        a.start(None);
+        finish_load(&mut a, &rx);
+        for typed in ["other/", "foo*", "bar"] {
+            a.search(typed.into());
+            finish_load(&mut a, &rx);
+            assert!(a.status.contains("limiting requests"), "{}", a.status);
+            assert_eq!((a.view.len(), a.has_more), (30, true));
+            assert_eq!(
+                (a.source.clone(), a.query.as_str()),
+                (Source::Search, "debian")
+            );
+            assert_eq!((a.glob.clone(), a.server_query.as_str()), (None, "debian"));
+        }
+        // The failed search is still there to try again.
+        press(&mut a, "/");
+        assert_eq!(a.prompt.as_ref().unwrap().input, "bar");
+        assert!(a.client.pause_left().is_some());
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn box_pages_are_cached_and_survive_a_failed_reload() {
+        use crate::api::fake;
+        let page = r#"{"tag":"a/b","username":"a","name":"b","downloads":"1"}"#;
+        let (mut a, rx, requests) =
+            fake_app(vec![(200, page.into()), (429, fake::RATE_LIMITED.into())]);
+        let next = |a: &mut App| a.on_msg(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        for _ in 0..2 {
+            a.search("a/b".into());
+            assert!(a.detail.as_ref().unwrap().data.is_none());
+            next(&mut a);
+            assert!(a.detail.as_ref().unwrap().data.is_some());
+        }
+        assert_eq!(requests.try_iter().count(), 1);
+        press(&mut a, "R");
+        next(&mut a);
+        let d = a.detail.as_ref().unwrap();
+        assert!(d.data.is_some() && d.error.is_none());
+        assert!(a.status.contains("limiting requests"), "{}", a.status);
     }
 
     /// `cargo test live_loading -- --ignored --nocapture`, about 45 s.
