@@ -2,7 +2,9 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const API_BASE: &str = "https://vagrantcloud.com/api/v2";
 pub const PORTAL_BASE: &str = "https://portal.cloud.hashicorp.com/vagrant/discover";
@@ -188,6 +190,100 @@ pub fn is_too_large(e: &anyhow::Error) -> bool {
         .is_some_and(|m| m.contains("message larger than max"))
 }
 
+/// The registry is limiting requests, so none was sent.
+#[derive(Debug)]
+pub struct RateLimited {
+    pub wait: Duration,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the registry is limiting requests; try again in {} s",
+            whole_secs(self.wait)
+        )
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// Seconds, rounded up, so a wait never shows as 0 before it ends.
+pub fn whole_secs(d: Duration) -> u64 {
+    d.as_millis().div_ceil(1000) as u64
+}
+
+/// Pause after a rate-limit answer that does not say how long to wait.
+const DEFAULT_PAUSE: Duration = Duration::from_secs(60);
+/// Longest pause to accept from the registry.
+const MAX_PAUSE: Duration = Duration::from_secs(3600);
+
+/// Reads a `Retry-After` header given in seconds.
+fn pause_from(retry_after: Option<&str>) -> Duration {
+    retry_after
+        .and_then(|v| v.trim().parse().ok())
+        .map(|s: u64| Duration::from_secs(s.max(1)).min(MAX_PAUSE))
+        .unwrap_or(DEFAULT_PAUSE)
+}
+
+/// How long an answer is reused. Answers are kept in memory only.
+const CACHE_TTL: Duration = Duration::from_secs(600);
+/// Most answer text to keep; all boxes of `bento` take almost 4 MB.
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+enum Answer {
+    Body(Arc<str>),
+    /// The list is too large to get, which is not worth asking again either.
+    TooLarge {
+        status: reqwest::StatusCode,
+        message: String,
+    },
+}
+
+impl Answer {
+    fn size(&self) -> usize {
+        match self {
+            Answer::Body(b) => b.len(),
+            Answer::TooLarge { message, .. } => message.len(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<String, (Instant, Answer)>,
+}
+
+impl Cache {
+    fn get(&self, key: &str, now: Instant) -> Option<Answer> {
+        let (at, answer) = self.entries.get(key)?;
+        (now.duration_since(*at) < CACHE_TTL).then(|| answer.clone())
+    }
+
+    /// Adds an answer, dropping expired ones and then the oldest to stay within
+    /// `max_bytes`.
+    fn put(&mut self, key: String, answer: Answer, now: Instant, max_bytes: usize) {
+        self.entries.remove(&key);
+        self.entries
+            .retain(|_, (at, _)| now.duration_since(*at) < CACHE_TTL);
+        if answer.size() > max_bytes {
+            return;
+        }
+        let mut total: usize = self.entries.values().map(|(_, a)| a.size()).sum();
+        while total + answer.size() > max_bytes {
+            let oldest = self.entries.iter().min_by_key(|(_, (at, _))| *at);
+            let Some(k) = oldest.map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some((_, a)) = self.entries.remove(&k) {
+                total -= a.size();
+            }
+        }
+        self.entries.insert(key, (now, answer));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerSort {
     Downloads,
@@ -223,6 +319,11 @@ pub const MAX_SEARCH_LIMIT: u32 = 200;
 pub struct Client {
     http: reqwest::blocking::Client,
     base: String,
+    cache: Arc<Mutex<Cache>>,
+    /// No request is sent before this time, after a rate-limit answer.
+    paused_until: Arc<Mutex<Option<Instant>>>,
+    /// Ask the registry even when the answer is in the cache.
+    fresh: bool,
 }
 
 impl Client {
@@ -234,7 +335,60 @@ impl Client {
         Ok(Self {
             http,
             base: API_BASE.to_string(),
+            cache: Arc::default(),
+            paused_until: Arc::default(),
+            fresh: false,
         })
+    }
+
+    /// The same client, but it does not read from the cache. New answers still
+    /// replace the cached ones.
+    pub fn fresh(&self) -> Self {
+        Self {
+            fresh: true,
+            ..self.clone()
+        }
+    }
+
+    /// Time left before requests are allowed again, after a rate-limit answer.
+    pub fn pause_left(&self) -> Option<Duration> {
+        let until = (*self.paused_until.lock().unwrap())?;
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    }
+
+    fn cached(&self, key: &str) -> Option<Answer> {
+        if self.fresh {
+            return None;
+        }
+        self.cache.lock().unwrap().get(key, Instant::now())
+    }
+
+    fn remember(&self, key: String, answer: Answer) {
+        self.cache
+            .lock()
+            .unwrap()
+            .put(key, answer, Instant::now(), CACHE_BYTES);
+    }
+
+    /// True when this search can be answered without a request.
+    pub fn has_search(&self, p: &SearchParams) -> bool {
+        self.request(&self.search_url(), &search_query(p))
+            .is_ok_and(|r| self.cached(r.url().as_str()).is_some())
+    }
+
+    fn search_url(&self) -> String {
+        format!("{}/search", self.base)
+    }
+
+    fn request(&self, url: &str, query: &[(&str, String)]) -> Result<reqwest::blocking::Request> {
+        self.http
+            .get(url)
+            .query(query)
+            .timeout(Duration::from_secs(60))
+            .build()
+            .with_context(|| format!("GET {url}"))
     }
 
     #[cfg(test)]
@@ -255,40 +409,57 @@ impl Client {
         url: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        let resp = self
-            .http
-            .get(url)
-            .query(query)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .with_context(|| format!("GET {url}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let message = resp.json::<ErrorBody>().ok().map(|b| b.message);
-            return Err(ApiError {
+        let request = self.request(url, query)?;
+        let key = request.url().to_string();
+        let error = |status, message| {
+            anyhow::Error::from(ApiError {
                 url: url.to_string(),
                 status,
                 message,
+            })
+        };
+        let decode =
+            |body: &str| serde_json::from_str::<T>(body).with_context(|| format!("decoding {url}"));
+        match self.cached(&key) {
+            Some(Answer::Body(body)) => return decode(&body),
+            Some(Answer::TooLarge { status, message }) => {
+                return Err(error(status, Some(message)));
             }
-            .into());
+            None => {}
         }
-        resp.json::<T>().with_context(|| format!("decoding {url}"))
+        if let Some(wait) = self.pause_left() {
+            return Err(RateLimited { wait }.into());
+        }
+        let resp = self
+            .http
+            .execute(request)
+            .with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            let body = resp.text().with_context(|| format!("GET {url}"))?;
+            let value = decode(&body)?;
+            self.remember(key, Answer::Body(body.into()));
+            return Ok(value);
+        }
+        let pause = pause_from(
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        );
+        let message = resp.json::<ErrorBody>().ok().map(|b| b.message);
+        let e = error(status, message.clone());
+        if is_too_large(&e) {
+            let message = message.unwrap_or_default();
+            self.remember(key, Answer::TooLarge { status, message });
+        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            *self.paused_until.lock().unwrap() = Some(Instant::now() + pause);
+            return Err(RateLimited { wait: pause }.into());
+        }
+        Err(e)
     }
 
     pub fn search(&self, p: &SearchParams) -> Result<Vec<BoxSummary>> {
-        let mut q: Vec<(&str, String)> = vec![
-            ("q", p.query.clone()),
-            ("sort", p.sort.as_param().to_string()),
-            (
-                "order",
-                if p.descending { "desc" } else { "asc" }.to_string(),
-            ),
-            ("limit", p.limit.to_string()),
-        ];
-        if let Some(prov) = &p.provider {
-            q.push(("provider", prov.clone()));
-        }
-        let r: SearchResponse = self.get_json(&format!("{}/search", self.base), &q)?;
+        let r: SearchResponse = self.get_json(&self.search_url(), &search_query(p))?;
         Ok(r.boxes)
     }
 
@@ -322,6 +493,22 @@ impl Client {
     }
 }
 
+fn search_query(p: &SearchParams) -> Vec<(&'static str, String)> {
+    let mut q: Vec<(&'static str, String)> = vec![
+        ("q", p.query.clone()),
+        ("sort", p.sort.as_param().to_string()),
+        (
+            "order",
+            if p.descending { "desc" } else { "asc" }.to_string(),
+        ),
+        ("limit", p.limit.to_string()),
+    ];
+    if let Some(prov) = &p.provider {
+        q.push(("provider", prov.clone()));
+    }
+    q
+}
+
 /// Splits `user/name` into its parts.
 pub fn split_tag(tag: &str) -> Option<(&str, &str)> {
     let (u, n) = tag.split_once('/')?;
@@ -351,9 +538,14 @@ pub mod fake {
                 let first = lines.next().unwrap().unwrap();
                 while !lines.next().unwrap().unwrap().is_empty() {}
                 let _ = tx.send(first.split(' ').nth(1).unwrap().to_string());
+                let more = if body == RATE_LIMITED {
+                    "Retry-After: 7\r\n"
+                } else {
+                    ""
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
@@ -363,6 +555,9 @@ pub mod fake {
     }
 
     pub const TOO_LARGE: &str = r#"{"code":8,"message":"grpc: received message larger than max (12601671 vs. 4194304)","errors":[]}"#;
+
+    /// Sent with `Retry-After: 7`.
+    pub const RATE_LIMITED: &str = r#"{"message":"rate limit exceeded"}"#;
 
     /// A search or user answer holding these boxes.
     pub fn boxes(tags: &[&str]) -> String {
@@ -385,18 +580,89 @@ mod tests {
     fn too_large_is_not_rate_limiting() {
         let (base, _rx) = fake::serve(vec![
             (429, fake::TOO_LARGE.into()),
-            (429, r#"{"message":"rate limit exceeded"}"#.into()),
             (504, "<html>Gateway Time-out</html>".into()),
+            (429, fake::RATE_LIMITED.into()),
         ]);
         let c = Client::with_base(base);
         let e = c.user_boxes("generic").unwrap_err();
         assert!(is_too_large(&e), "{e:#}");
-        let e = c.user_boxes("generic").unwrap_err();
-        assert!(!is_too_large(&e));
-        assert!(format!("{e:#}").contains("rate limit exceeded"));
-        let e = c.user_boxes("generic").unwrap_err();
+        assert_eq!(c.pause_left(), None);
+        let e = c.user_boxes("other").unwrap_err();
         assert!(!is_too_large(&e));
         assert!(format!("{e:#}").contains("504"));
+        assert_eq!(c.pause_left(), None);
+        let e = c.user_boxes("other").unwrap_err();
+        assert!(!is_too_large(&e));
+        assert!(e.is::<RateLimited>(), "{e:#}");
+        assert!(format!("{e:#}").contains("7 s"), "{e:#}");
+    }
+
+    #[test]
+    fn pause_blocks_requests_but_not_cached_answers() {
+        let (base, rx) = fake::serve(vec![
+            (200, fake::boxes(&["bento/a"])),
+            (429, fake::RATE_LIMITED.into()),
+            (200, fake::boxes(&["other/a"])),
+        ]);
+        let c = Client::with_base(base);
+        c.user_boxes("bento").unwrap();
+        assert!(c.user_boxes("other").unwrap_err().is::<RateLimited>());
+        let left = c.pause_left().unwrap();
+        assert!(left > Duration::from_secs(5) && left <= Duration::from_secs(7));
+        assert!(c.user_boxes("other").unwrap_err().is::<RateLimited>());
+        assert_eq!(c.user_boxes("bento").unwrap().len(), 1);
+        assert_eq!(rx.try_iter().count(), 2);
+        // Requests go out again once the pause is over.
+        *c.paused_until.lock().unwrap() = Some(Instant::now());
+        assert_eq!(c.user_boxes("other").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_after_seconds() {
+        assert_eq!(pause_from(Some("12")), Duration::from_secs(12));
+        assert_eq!(pause_from(Some("0")), Duration::from_secs(1));
+        assert_eq!(pause_from(Some("999999")), MAX_PAUSE);
+        assert_eq!(pause_from(None), DEFAULT_PAUSE);
+        assert_eq!(
+            pause_from(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            DEFAULT_PAUSE
+        );
+        assert_eq!(whole_secs(Duration::from_millis(1200)), 2);
+    }
+
+    #[test]
+    fn repeated_requests_use_the_cache_until_fresh() {
+        let (base, rx) = fake::serve(vec![
+            (200, fake::boxes(&["bento/a"])),
+            (200, fake::boxes(&["bento/a", "bento/b"])),
+            (429, fake::TOO_LARGE.into()),
+        ]);
+        let c = Client::with_base(base);
+        assert_eq!(c.user_boxes("bento").unwrap().len(), 1);
+        assert_eq!(c.user_boxes("bento").unwrap().len(), 1);
+        assert_eq!(c.fresh().user_boxes("bento").unwrap().len(), 2);
+        assert_eq!(c.user_boxes("bento").unwrap().len(), 2);
+        for _ in 0..2 {
+            assert!(is_too_large(&c.user_boxes("generic").unwrap_err()));
+        }
+        assert_eq!(rx.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn cache_expires_and_drops_the_oldest() {
+        let body = |n: usize| Answer::Body("x".repeat(n).into());
+        let mut c = Cache::default();
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        c.put("a".into(), body(40), t, 100);
+        c.put("b".into(), body(40), t + secs(1), 100);
+        c.put("c".into(), body(40), t + secs(2), 100);
+        assert!(c.get("a", t + secs(2)).is_none());
+        assert!(c.get("b", t + secs(2)).is_some());
+        c.put("huge".into(), body(101), t + secs(3), 100);
+        assert!(c.get("huge", t + secs(3)).is_none());
+        assert!(c.get("c", t + secs(3)).is_some());
+        assert!(c.get("c", t + secs(2) + CACHE_TTL).is_none());
     }
 
     #[test]
@@ -415,7 +681,7 @@ mod tests {
         let req = rx.recv().unwrap();
         assert!(req.contains("q=generic%2F&"), "{req}");
         assert!(req.contains("limit=200"), "{req}");
-        assert!(c.search_owner("generic").is_err());
+        assert!(c.fresh().search_owner("generic").is_err());
     }
 
     const DETAIL: &str = r#"{"tag":"bento/ubuntu-26.04","username":"bento","name":"ubuntu-26.04","private":false,

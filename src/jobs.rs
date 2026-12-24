@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,14 +56,35 @@ pub enum Load {
     UserSearch,
 }
 
+/// Identifies one load, so it can stop once a newer one has replaced it.
+pub struct Ticket {
+    pub generation: u64,
+    pub latest: Arc<AtomicU64>,
+}
+
+impl Ticket {
+    fn is_current(&self) -> bool {
+        self.latest.load(Ordering::SeqCst) == self.generation
+    }
+}
+
+/// Runs a search. If it needs a request, waits for `delay` first and sends nothing
+/// when a newer load has started by then.
 pub fn spawn_search(
     client: Client,
     tx: Sender<Msg>,
     params: SearchParams,
-    generation: u64,
+    ticket: Ticket,
     more: bool,
+    delay: Duration,
 ) {
     thread::spawn(move || {
+        if !delay.is_zero() && !client.has_search(&params) {
+            thread::sleep(delay);
+            if !ticket.is_current() {
+                return;
+            }
+        }
         let limit = params.limit;
         let kind = if more {
             Load::More { limit }
@@ -72,18 +93,22 @@ pub fn spawn_search(
         };
         let result = client.search(&params);
         let _ = tx.send(Msg::Boxes {
-            generation,
+            generation: ticket.generation,
             kind,
             result,
         });
     });
 }
 
-pub fn spawn_user(client: Client, tx: Sender<Msg>, user: String, generation: u64) {
+pub fn spawn_user(client: Client, tx: Sender<Msg>, user: String, ticket: Ticket) {
     thread::spawn(move || {
+        let generation = ticket.generation;
         let mut kind = Load::User;
         let mut result = client.user_boxes(&user);
         if result.as_ref().is_err_and(is_too_large) {
+            if !ticket.is_current() {
+                return;
+            }
             let _ = tx.send(Msg::LoadStatus {
                 generation,
                 text: format!("box list of {user} is too large, searching (up to a minute)…"),

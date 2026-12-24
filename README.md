@@ -74,6 +74,14 @@ Run `mise activate` in your shell profile to put these tools on `PATH`.
 
   `*` matches any run of characters, `?` one character; case is ignored.
   Press `s` to sort by updated or created to see the newest first.
+- Send few requests, since the registry limits how many it answers:
+  - Searches, group lists and box pages are kept in memory for 10 minutes.
+    Press `R` to load them again.
+  - When every match is already loaded, sorting, the provider filter and a
+    narrower wildcard search use the loaded boxes. When only the first
+    results are loaded, they search again so that no match is missed.
+  - If the registry limits requests, the list stays, the title bar counts
+    down, and no request is sent until then.
 - Mark several boxes (`space`, `v`) and act on all of them at once.
 - Box page: versions, providers per version, architectures, checksums,
   download URLs and descriptions.
