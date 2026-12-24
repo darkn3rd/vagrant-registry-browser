@@ -558,7 +558,7 @@ const HELP: &[(&str, &str)] = &[
         "u / U",
         "browse a user's boxes / the highlighted box's owner",
     ),
-    ("n", "load next page (also at the bottom of the list)"),
+    ("n", "load more boxes (also at the bottom of the list)"),
     ("space / v / c", "mark box / mark all visible / clear marks"),
     ("Enter", "open box page"),
     ("i", "write a Vagrantfile for marked boxes (multi-machine)"),

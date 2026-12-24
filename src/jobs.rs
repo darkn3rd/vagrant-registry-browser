@@ -1,7 +1,7 @@
 //! Background work: API fetches, box downloads and external commands.
 //! Every worker reports back to the UI thread over an mpsc channel.
 
-use crate::api::{BoxSummary, Client, SearchParams};
+use crate::api::{BoxSummary, Client, SearchParams, is_too_large};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,13 @@ pub enum Msg {
     /// Result of a search or user listing. `generation` lets the UI drop stale answers.
     Boxes {
         generation: u64,
-        append: bool,
+        kind: Load,
         result: Result<Vec<BoxSummary>>,
+    },
+    /// What a running search or user listing is doing now.
+    LoadStatus {
+        generation: u64,
+        text: String,
     },
     Detail {
         tag: String,
@@ -38,18 +43,37 @@ pub enum Msg {
     },
 }
 
+/// What a `Msg::Boxes` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    /// A new search for up to `limit` boxes.
+    Search { limit: u32 },
+    /// The same search again with a larger `limit`.
+    More { limit: u32 },
+    /// Every box of a user.
+    User,
+    /// Boxes of a user found by searching, because the full list is too large.
+    UserSearch,
+}
+
 pub fn spawn_search(
     client: Client,
     tx: Sender<Msg>,
     params: SearchParams,
     generation: u64,
-    append: bool,
+    more: bool,
 ) {
     thread::spawn(move || {
+        let limit = params.limit;
+        let kind = if more {
+            Load::More { limit }
+        } else {
+            Load::Search { limit }
+        };
         let result = client.search(&params);
         let _ = tx.send(Msg::Boxes {
             generation,
-            append,
+            kind,
             result,
         });
     });
@@ -57,10 +81,19 @@ pub fn spawn_search(
 
 pub fn spawn_user(client: Client, tx: Sender<Msg>, user: String, generation: u64) {
     thread::spawn(move || {
-        let result = client.user_boxes(&user);
+        let mut kind = Load::User;
+        let mut result = client.user_boxes(&user);
+        if result.as_ref().is_err_and(is_too_large) {
+            let _ = tx.send(Msg::LoadStatus {
+                generation,
+                text: format!("box list of {user} is too large, searching (up to a minute)…"),
+            });
+            kind = Load::UserSearch;
+            result = client.search_owner(&user);
+        }
         let _ = tx.send(Msg::Boxes {
             generation,
-            append: false,
+            kind,
             result,
         });
     });
