@@ -4,6 +4,8 @@ Terminal UI (ratatui) for browsing the public Vagrant box registry
 (`vagrantcloud.com/api/v2`, the API behind
 `portal.cloud.hashicorp.com/vagrant/discover`).
 
+![Browsing bento and generic boxes and opening their pages to see providers and architectures](docs/demo.gif)
+
 ```
 vrb [QUERY] [--user ORG] [--download-dir DIR] [--export-bin PATH]
 ```
