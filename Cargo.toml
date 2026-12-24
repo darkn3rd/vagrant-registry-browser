@@ -1,6 +1,6 @@
 [package]
 name = "vrb"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Terminal UI for browsing the public Vagrant box registry"
 repository = "https://github.com/darkn3rd/vagrant-registry-browser"
