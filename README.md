@@ -57,9 +57,12 @@ Run `mise activate` in your shell profile to put these tools on `PATH`.
 
 ## What it does
 
-- Search the registry, page through results, sort (downloads, updated,
-  created, name, version), filter by provider, architecture and text.
-- List every box of one user or org (`u`, or `--user bento`).
+- Search the registry, load more results (`n`, up to 200 boxes), sort
+  (downloads, updated, created, name, version), filter by provider,
+  architecture and text.
+- List every box of one user or org (`u`, or `--user bento`). A few users,
+  such as `generic`, have a list too large for the API. The app then shows
+  the boxes a search finds, which can take half a minute.
 - Search within one group from `/` (or the `QUERY` argument):
 
   | Type                  | Shows                                           |

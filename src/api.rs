@@ -155,6 +155,39 @@ struct UserResponse {
     boxes: Vec<BoxSummary>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    message: String,
+}
+
+/// An HTTP error answer, with the API's own message when it sent one.
+#[derive(Debug)]
+pub struct ApiError {
+    url: String,
+    status: reqwest::StatusCode,
+    message: Option<String>,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GET {}: HTTP {}", self.url, self.status)?;
+        match &self.message {
+            Some(m) => write!(f, ": {m}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// True when the registry could not build the answer because it is too big. The
+/// API reports this as HTTP 429, like rate limiting, so only the message tells.
+pub fn is_too_large(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ApiError>()
+        .and_then(|e| e.message.as_deref())
+        .is_some_and(|m| m.contains("message larger than max"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerSort {
     Downloads,
@@ -178,9 +211,13 @@ pub struct SearchParams {
     pub provider: Option<String>,
     pub sort: ServerSort,
     pub descending: bool,
-    pub page: u32,
     pub limit: u32,
 }
+
+/// Largest search `limit` to ask for. The API has no working paging parameter, and
+/// its answer time grows with `limit`: about 26 s for 200 boxes and 38 s for 300,
+/// with a gateway timeout at 50 s.
+pub const MAX_SEARCH_LIMIT: u32 = 200;
 
 #[derive(Clone)]
 pub struct Client {
@@ -200,6 +237,14 @@ impl Client {
         })
     }
 
+    #[cfg(test)]
+    pub fn with_base(base: String) -> Self {
+        Self {
+            base,
+            ..Self::new().unwrap()
+        }
+    }
+
     /// Raw HTTP client, without a total timeout, for large downloads.
     pub fn http(&self) -> &reqwest::blocking::Client {
         &self.http
@@ -214,12 +259,18 @@ impl Client {
             .http
             .get(url)
             .query(query)
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .send()
             .with_context(|| format!("GET {url}"))?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("GET {url}: HTTP {status}");
+            let message = resp.json::<ErrorBody>().ok().map(|b| b.message);
+            return Err(ApiError {
+                url: url.to_string(),
+                status,
+                message,
+            }
+            .into());
         }
         resp.json::<T>().with_context(|| format!("decoding {url}"))
     }
@@ -233,7 +284,6 @@ impl Client {
                 if p.descending { "desc" } else { "asc" }.to_string(),
             ),
             ("limit", p.limit.to_string()),
-            ("page", p.page.to_string()),
         ];
         if let Some(prov) = &p.provider {
             q.push(("provider", prov.clone()));
@@ -246,6 +296,25 @@ impl Client {
     pub fn user_boxes(&self, user: &str) -> Result<Vec<BoxSummary>> {
         let r: UserResponse = self.get_json(&format!("{}/user/{user}", self.base), &[])?;
         Ok(r.boxes)
+    }
+
+    /// Boxes of one user found by searching, for users whose full list is too large.
+    /// Boxes beyond the search limit are missing.
+    pub fn search_owner(&self, user: &str) -> Result<Vec<BoxSummary>> {
+        let mut boxes = self.search(&SearchParams {
+            query: format!("{user}/"),
+            provider: None,
+            sort: ServerSort::Downloads,
+            descending: true,
+            limit: MAX_SEARCH_LIMIT,
+        })?;
+        boxes.retain(|b| b.username.eq_ignore_ascii_case(user));
+        if boxes.is_empty() {
+            bail!(
+                "the box list of {user} is too large for the registry API, and a search found none"
+            );
+        }
+        Ok(boxes)
     }
 
     pub fn box_detail(&self, user: &str, name: &str) -> Result<BoxSummary> {
@@ -262,9 +331,92 @@ pub fn split_tag(tag: &str) -> Option<(&str, &str)> {
     Some((u, n))
 }
 
+/// Answers HTTP requests from canned replies, to test without the real registry.
+#[cfg(test)]
+pub mod fake {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{Receiver, channel};
+
+    /// Serves one `(status, body)` per request, in order. Returns the base URL and
+    /// the request paths as they arrive.
+    pub fn serve(replies: Vec<(u16, String)>) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                let _ = tx.send(first.split(' ').nth(1).unwrap().to_string());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (base, rx)
+    }
+
+    pub const TOO_LARGE: &str = r#"{"code":8,"message":"grpc: received message larger than max (12601671 vs. 4194304)","errors":[]}"#;
+
+    /// A search or user answer holding these boxes.
+    pub fn boxes(tags: &[&str]) -> String {
+        let list: Vec<String> = tags
+            .iter()
+            .map(|t| {
+                let (u, n) = t.split_once('/').unwrap();
+                format!(r#"{{"tag":"{t}","username":"{u}","name":"{n}","downloads":"1"}}"#)
+            })
+            .collect();
+        format!(r#"{{"boxes":[{}]}}"#, list.join(","))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn too_large_is_not_rate_limiting() {
+        let (base, _rx) = fake::serve(vec![
+            (429, fake::TOO_LARGE.into()),
+            (429, r#"{"message":"rate limit exceeded"}"#.into()),
+            (504, "<html>Gateway Time-out</html>".into()),
+        ]);
+        let c = Client::with_base(base);
+        let e = c.user_boxes("generic").unwrap_err();
+        assert!(is_too_large(&e), "{e:#}");
+        let e = c.user_boxes("generic").unwrap_err();
+        assert!(!is_too_large(&e));
+        assert!(format!("{e:#}").contains("rate limit exceeded"));
+        let e = c.user_boxes("generic").unwrap_err();
+        assert!(!is_too_large(&e));
+        assert!(format!("{e:#}").contains("504"));
+    }
+
+    #[test]
+    fn owner_search_keeps_only_that_owner() {
+        let (base, rx) = fake::serve(vec![
+            (
+                200,
+                fake::boxes(&["generic/a", "generic-x32/b", "Generic/c"]),
+            ),
+            (200, fake::boxes(&["other/a"])),
+        ]);
+        let c = Client::with_base(base);
+        let got = c.search_owner("generic").unwrap();
+        let tags: Vec<&str> = got.iter().map(|b| b.tag.as_str()).collect();
+        assert_eq!(tags, vec!["generic/a", "Generic/c"]);
+        let req = rx.recv().unwrap();
+        assert!(req.contains("q=generic%2F&"), "{req}");
+        assert!(req.contains("limit=200"), "{req}");
+        assert!(c.search_owner("generic").is_err());
+    }
 
     const DETAIL: &str = r#"{"tag":"bento/ubuntu-26.04","username":"bento","name":"ubuntu-26.04","private":false,
       "downloads":"1234","created_at":"2026-06-01T00:00:00Z","updated_at":"2026-06-09T00:00:00Z",
@@ -326,7 +478,6 @@ mod live_tests {
                 provider: None,
                 sort: ServerSort::Downloads,
                 descending: true,
-                page: 1,
                 limit: 5,
             })
             .unwrap();

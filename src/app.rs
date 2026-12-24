@@ -1,8 +1,10 @@
 //! Application state and key handling.
 
 use crate::actions::{self, BoxSpec, ExportSpec};
-use crate::api::{BoxSummary, Client, Provider, SearchParams, ServerSort, Version};
-use crate::jobs::{self, Msg};
+use crate::api::{
+    BoxSummary, Client, MAX_SEARCH_LIMIT, Provider, SearchParams, ServerSort, Version,
+};
+use crate::jobs::{self, Load, Msg};
 use crate::pattern::{SearchIntent, glob_match, parse_search};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
@@ -23,7 +25,8 @@ pub const PROVIDERS: &[&str] = &[
     "docker",
 ];
 pub const ARCHS: &[&str] = &["amd64", "arm64", "i386"];
-const PAGE_SIZE: u32 = 30;
+/// `limit` of a new search; each load of more boxes doubles it.
+const FIRST_LIMIT: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortCol {
@@ -290,7 +293,8 @@ pub struct App {
     pub view: Vec<usize>,
     pub table: TableState,
     pub selected: BTreeSet<String>,
-    pub page: u32,
+    /// `limit` of the last search that worked.
+    limit: u32,
     pub has_more: bool,
     pub loading: bool,
     generation: u64,
@@ -326,7 +330,7 @@ impl App {
             view: Vec::new(),
             table: TableState::default(),
             selected: BTreeSet::new(),
-            page: 1,
+            limit: FIRST_LIMIT,
             has_more: false,
             loading: false,
             generation: 0,
@@ -352,14 +356,13 @@ impl App {
 
     // ---------------------------------------------------------------- loading
 
-    fn search_params(&self) -> SearchParams {
+    fn search_params(&self, limit: u32) -> SearchParams {
         SearchParams {
             query: self.server_query.clone(),
             provider: self.provider.map(str::to_string),
             sort: self.sort.server().unwrap_or(ServerSort::Downloads),
             descending: self.descending,
-            page: self.page,
-            limit: PAGE_SIZE,
+            limit,
         }
     }
 
@@ -370,30 +373,32 @@ impl App {
 
     pub fn run_search(&mut self) {
         self.source = Source::Search;
-        self.page = 1;
+        self.limit = FIRST_LIMIT;
+        self.has_more = false;
         self.generation += 1;
         self.loading = true;
         self.status = format!("searching \"{}\"…", self.server_query);
         jobs::spawn_search(
             self.client.clone(),
             self.tx.clone(),
-            self.search_params(),
+            self.search_params(FIRST_LIMIT),
             self.generation,
             false,
         );
     }
 
+    /// Repeats the search with a larger `limit`, since the API cannot page.
     fn load_more(&mut self) {
         if self.loading || !self.has_more || self.source != Source::Search {
             return;
         }
-        self.page += 1;
+        let limit = (self.limit * 2).min(MAX_SEARCH_LIMIT);
         self.loading = true;
-        self.status = format!("loading page {}…", self.page);
+        self.status = format!("loading up to {limit} boxes…");
         jobs::spawn_search(
             self.client.clone(),
             self.tx.clone(),
-            self.search_params(),
+            self.search_params(limit),
             self.generation,
             true,
         );
@@ -402,6 +407,7 @@ impl App {
     pub fn load_user(&mut self, user: String) {
         self.generation += 1;
         self.loading = true;
+        self.has_more = false;
         self.status = format!("loading boxes of {user}…");
         self.source = Source::User(user.clone());
         jobs::spawn_user(self.client.clone(), self.tx.clone(), user, self.generation);
@@ -427,7 +433,7 @@ impl App {
         match msg {
             Msg::Boxes {
                 generation,
-                append,
+                kind,
                 result,
             } => {
                 if generation != self.generation {
@@ -436,9 +442,9 @@ impl App {
                 self.loading = false;
                 match result {
                     Ok(boxes) => {
-                        let n = boxes.len();
-                        self.has_more = self.source == Source::Search && n as u32 >= PAGE_SIZE;
-                        if append {
+                        let n = boxes.len() as u32;
+                        let before = self.rows.len();
+                        if matches!(kind, Load::More { .. }) {
                             let known: BTreeSet<String> =
                                 self.rows.iter().map(|b| b.tag.clone()).collect();
                             self.rows
@@ -452,13 +458,33 @@ impl App {
                             Some(g) => format!(", {} match {g}", self.view.len()),
                             None => String::new(),
                         };
-                        self.status = format!(
-                            "{} boxes loaded{matched}{}",
-                            self.rows.len(),
-                            if self.has_more { " (n: more)" } else { "" }
-                        );
+                        let mut note = "";
+                        self.has_more = false;
+                        match kind {
+                            Load::Search { limit } | Load::More { limit } => {
+                                self.limit = limit;
+                                let grew =
+                                    matches!(kind, Load::Search { .. }) || self.rows.len() > before;
+                                if n >= limit && limit >= MAX_SEARCH_LIMIT {
+                                    note = " (search maximum; narrow the search to see others)";
+                                } else if n >= limit && grew {
+                                    self.has_more = true;
+                                    note = " (n: more)";
+                                }
+                            }
+                            Load::User => {}
+                            Load::UserSearch => {
+                                note = " by search (full list too large, some may be missing)";
+                            }
+                        }
+                        self.status = format!("{} boxes loaded{matched}{note}", self.rows.len());
                     }
                     Err(e) => self.error(format!("{e:#}")),
+                }
+            }
+            Msg::LoadStatus { generation, text } => {
+                if generation == self.generation {
+                    self.status = text;
                 }
             }
             Msg::Detail { tag, result } => {
@@ -1366,6 +1392,163 @@ mod tests {
         assert_eq!(alma.version.as_deref(), Some("2.0"));
         a.on_key(KeyEvent::from(KeyCode::Char('c')));
         assert!(a.selected.is_empty());
+    }
+
+    /// An app whose registry gives these replies, plus the request paths it gets.
+    fn fake_app(
+        replies: Vec<(u16, String)>,
+    ) -> (
+        App,
+        std::sync::mpsc::Receiver<Msg>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (base, requests) = crate::api::fake::serve(replies);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = Client::with_base(base);
+        let app = App::new(client, tx, "debian".into(), PathBuf::from("dl"));
+        (app, rx, requests)
+    }
+
+    /// Handles messages until the running load ends.
+    fn finish_load(a: &mut App, rx: &std::sync::mpsc::Receiver<Msg>) {
+        while a.loading {
+            a.on_msg(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+        }
+    }
+
+    /// A reply with `n` boxes, `u/0` first.
+    fn numbered(n: usize) -> (u16, String) {
+        let tags: Vec<String> = (0..n).map(|i| format!("u/{i}")).collect();
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        (200, crate::api::fake::boxes(&tags))
+    }
+
+    #[test]
+    fn load_more_grows_limit_up_to_the_maximum() {
+        let (mut a, rx, requests) = fake_app(vec![
+            numbered(30),
+            numbered(60),
+            (504, String::new()),
+            numbered(120),
+            numbered(200),
+        ]);
+        a.start(None);
+        finish_load(&mut a, &rx);
+        assert!(a.has_more);
+        for _ in 0..7 {
+            a.on_key(KeyEvent::from(KeyCode::Down));
+        }
+        let tag = a.current_row().unwrap().tag.clone();
+        // The 504 changes nothing, so the next `n` asks for the same limit again.
+        for (rows, more) in [(60, true), (60, true), (120, true), (200, false)] {
+            a.on_key(KeyEvent::from(KeyCode::Char('n')));
+            finish_load(&mut a, &rx);
+            assert_eq!((a.rows.len(), a.has_more), (rows, more));
+            assert_eq!(a.current_row().unwrap().tag, tag);
+        }
+        assert!(!a.status.contains("n: more"));
+        assert!(a.status.contains("search maximum"));
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(!a.loading);
+        let limits: Vec<String> = requests
+            .try_iter()
+            .map(|r| r.split("limit=").nth(1).unwrap().to_string())
+            .collect();
+        assert_eq!(limits, vec!["30", "60", "120", "120", "200"]);
+    }
+
+    #[test]
+    fn list_bottom_loads_more_until_the_results_end() {
+        let (mut a, rx, _requests) = fake_app(vec![numbered(30), numbered(45)]);
+        a.start(None);
+        finish_load(&mut a, &rx);
+        a.on_key(KeyEvent::from(KeyCode::End));
+        assert!(a.loading);
+        finish_load(&mut a, &rx);
+        assert_eq!((a.rows.len(), a.has_more), (45, false));
+        assert_eq!(a.status, "45 boxes loaded");
+    }
+
+    #[test]
+    fn nothing_more_when_a_larger_limit_adds_no_rows() {
+        let (mut a, rx, _requests) = fake_app(vec![numbered(30), numbered(30)]);
+        a.start(None);
+        finish_load(&mut a, &rx);
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        finish_load(&mut a, &rx);
+        assert_eq!((a.rows.len(), a.has_more), (30, false));
+    }
+
+    #[test]
+    fn too_large_user_falls_back_to_search() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![
+            (429, fake::TOO_LARGE.into()),
+            (200, fake::boxes(&["generic/a", "generic-x32/b"])),
+        ]);
+        a.start(Some("generic".into()));
+        finish_load(&mut a, &rx);
+        assert_eq!(tags(&a), vec!["generic/a"]);
+        assert!(a.status.contains("some may be missing"), "{}", a.status);
+        assert!(!a.has_more);
+        assert_eq!(requests.recv().unwrap(), "/user/generic");
+        assert!(requests.recv().unwrap().starts_with("/search?"));
+    }
+
+    #[test]
+    fn too_large_group_search_falls_back_once_and_keeps_the_glob() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![
+            (429, fake::TOO_LARGE.into()),
+            (
+                200,
+                fake::boxes(&["generic/debian12", "generic/alma9", "generic-x32/debian9"]),
+            ),
+        ]);
+        a.search("generic/deb*".into());
+        finish_load(&mut a, &rx);
+        assert_eq!(tags(&a), vec!["generic/debian12"]);
+        assert!(a.status.starts_with("2 boxes loaded, 1 match"));
+        assert_eq!(requests.recv().unwrap(), "/user/generic");
+        assert!(requests.recv().unwrap().contains("q=generic%2F&"));
+        assert!(requests.recv().is_err(), "no further requests");
+    }
+
+    #[test]
+    fn normal_user_needs_no_search() {
+        use crate::api::fake;
+        let (mut a, rx, requests) = fake_app(vec![(200, fake::boxes(&["bento/a", "bento/b"]))]);
+        a.has_more = true;
+        a.start(Some("bento".into()));
+        assert!(!a.has_more);
+        finish_load(&mut a, &rx);
+        assert_eq!(a.status, "2 boxes loaded");
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    /// `cargo test live_loading -- --ignored --nocapture`, about 45 s.
+    #[test]
+    #[ignore]
+    fn live_loading() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = Client::new().unwrap();
+        let mut a = App::new(client, tx, "generic".into(), PathBuf::from("dl"));
+        let finish = |a: &mut App| {
+            while a.loading {
+                a.on_msg(rx.recv().unwrap());
+                println!("{}", a.status);
+            }
+        };
+        a.start(None);
+        finish(&mut a);
+        assert_eq!(a.rows.len(), 30);
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        finish(&mut a);
+        assert_eq!(a.rows.len(), 60);
+        a.search("generic/".into());
+        finish(&mut a);
+        assert!(a.rows.len() > 50);
+        assert!(a.rows.iter().all(|b| b.username == "generic"));
     }
 
     #[test]
