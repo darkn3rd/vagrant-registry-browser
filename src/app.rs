@@ -520,7 +520,8 @@ impl App {
                                 .extend(boxes.into_iter().filter(|b| !known.contains(&b.tag)));
                         } else {
                             self.rows = boxes;
-                            self.table.select(Some(0));
+                            // The old view points into the old rows, so there is no row to keep.
+                            self.view.clear();
                         }
                         self.rebuild_view();
                         let mut note = "";
@@ -1649,6 +1650,26 @@ mod tests {
         assert_eq!(requests.recv().unwrap(), "/user/generic");
         assert!(requests.recv().unwrap().contains("q=generic%2F&"));
         assert!(requests.recv().is_err(), "no further requests");
+    }
+
+    #[test]
+    fn new_results_highlight_the_top_row() {
+        use crate::api::fake;
+        let (mut a, rx, _requests) =
+            fake_app(vec![(200, fake::boxes(&["new/c", "new/a", "new/b"]))]);
+        a.sort = SortCol::Name;
+        a.descending = false;
+        a.rows = vec![
+            row("old/b", 1, "1", &[]),
+            row("old/c", 1, "1", &[]),
+            row("old/a", 1, "1", &[]),
+        ];
+        a.rebuild_view();
+        // The old top row is `old/a`, in the place `new/b` gets.
+        a.load_user("new".into(), false);
+        finish_load(&mut a, &rx);
+        assert_eq!(tags(&a), vec!["new/a", "new/b", "new/c"]);
+        assert_eq!(a.current_row().unwrap().tag, "new/a");
     }
 
     #[test]
